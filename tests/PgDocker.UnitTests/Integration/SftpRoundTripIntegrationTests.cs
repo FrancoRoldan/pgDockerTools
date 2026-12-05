@@ -50,7 +50,7 @@ sftp:
 
         var services = new ServiceCollection();
         services.AddSingleton<ILogger>(new LoggerConfiguration().WriteTo.Console().CreateLogger());
-        services.AddScoped<IConfigurationService, ConfigurationService>();
+        services.AddSingleton<IConfigurationService, ConfigurationService>();
         services.AddScoped<IHashService, HashService>();
         services.AddScoped<ICompressionService, CompressionService>();
         services.AddScoped<IBackupLocatorService, BackupLocatorService>();
@@ -72,7 +72,9 @@ sftp:
         var hashService = _sp.GetRequiredService<IHashService>();
         var sftp = _sp.GetRequiredService<ISftpService>();
 
-        var backupDir = Path.Combine(_root, BackupName);
+        // Backups live under <backup.path>/<container>/; the container here is "unused".
+        var containerDir = Path.Combine(_root, "unused");
+        var backupDir = Path.Combine(containerDir, BackupName);
         Directory.CreateDirectory(backupDir);
         var dump = Path.Combine(backupDir, "app.dump");
         await File.WriteAllTextAsync(dump, "fake dump content");
@@ -85,7 +87,7 @@ sftp:
 
         // Wipe local copy so the download has to bring everything back.
         Directory.Delete(backupDir, recursive: true);
-        foreach (var archive in Directory.GetFiles(_root, BackupName + ".*"))
+        foreach (var archive in Directory.GetFiles(containerDir, BackupName + ".*"))
             File.Delete(archive);
 
         await sftp.DownloadBackupAsync(BackupName, _configPath);

@@ -2,12 +2,34 @@ namespace PgDocker.Services;
 
 using PgDocker.Core.Interfaces;
 using PgDocker.Core.Models;
+using YamlDotNet.Core;
+using YamlDotNet.Core.Events;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
 public class ConfigurationService : IConfigurationService
 {
+    /// <summary>Container the next loads are scoped to; null = the only one configured.</summary>
+    public string? Target { get; set; }
+
     public async Task<PgDockerConfig> LoadConfigurationAsync(string configPath)
+    {
+        var config = await LoadRawAsync(configPath);
+        var target = SelectTarget(config.Targets, Target);
+
+        // Each container gets its own folder, locally and on the SFTP server, so backups never mix.
+        config.Postgres = target;
+        config.Backup.Path = Path.Combine(config.Backup.Path, target.Container);
+        if (!string.IsNullOrWhiteSpace(config.Sftp.RemotePath))
+            config.Sftp.RemotePath = config.Sftp.RemotePath.TrimEnd('/') + "/" + target.Container;
+
+        return config;
+    }
+
+    public async Task<IReadOnlyList<PostgresConfig>> LoadTargetsAsync(string configPath) =>
+        (await LoadRawAsync(configPath)).Targets;
+
+    private async Task<PgDockerConfig> LoadRawAsync(string configPath)
     {
         try
         {
@@ -15,16 +37,8 @@ public class ConfigurationService : IConfigurationService
             if (!File.Exists(resolvedPath))
                 throw new FileNotFoundException($"Configuration file not found: {resolvedPath}");
 
-            var yaml = await File.ReadAllTextAsync(resolvedPath);
-            var deserializer = new DeserializerBuilder()
-                .WithNamingConvention(CamelCaseNamingConvention.Instance)
-                .Build();
-
-            var config = deserializer.Deserialize<PgDockerConfig>(yaml) ?? new PgDockerConfig();
-
-            // Apply environment variable overrides
+            var config = Parse(await File.ReadAllTextAsync(resolvedPath));
             ApplyEnvironmentOverrides(config);
-
             ValidateConfiguration(config);
             return config;
         }
@@ -32,6 +46,31 @@ public class ConfigurationService : IConfigurationService
         {
             throw new InvalidOperationException($"Failed to load configuration: {ex.Message}", ex);
         }
+    }
+
+    public static PgDockerConfig Parse(string yaml)
+    {
+        var deserializer = new DeserializerBuilder()
+            .WithNamingConvention(CamelCaseNamingConvention.Instance)
+            .WithTypeConverter(new SingleOrListConverter())
+            .Build();
+
+        return deserializer.Deserialize<PgDockerConfig>(yaml) ?? new PgDockerConfig();
+    }
+
+    private static PostgresConfig SelectTarget(List<PostgresConfig> targets, string? name)
+    {
+        if (name == null)
+        {
+            if (targets.Count == 1)
+                return targets[0];
+            throw new InvalidOperationException(
+                $"Several containers configured ({string.Join(", ", targets.Select(t => t.Container))}); choose one with -t <container>");
+        }
+
+        return targets.FirstOrDefault(t => t.Container == name)
+            ?? throw new InvalidOperationException(
+                $"Container '{name}' is not in the configuration. Configured: {string.Join(", ", targets.Select(t => t.Container))}");
     }
 
     private string ResolveConfigurationPath(string configPath)
@@ -54,11 +93,15 @@ public class ConfigurationService : IConfigurationService
 
     public void ValidateConfiguration(PgDockerConfig config)
     {
-        if (string.IsNullOrWhiteSpace(config.Postgres.Container))
+        if (config.Targets.Count == 0)
+            throw new InvalidOperationException("At least one Postgres container is required under 'postgres'");
+
+        if (config.Targets.Any(t => string.IsNullOrWhiteSpace(t.Container)))
             throw new InvalidOperationException("Postgres container name is required");
 
-        if (string.IsNullOrWhiteSpace(config.Postgres.Username))
-            throw new InvalidOperationException("Postgres username is required");
+        var duplicate = config.Targets.GroupBy(t => t.Container).FirstOrDefault(g => g.Count() > 1);
+        if (duplicate != null)
+            throw new InvalidOperationException($"Container '{duplicate.Key}' is listed more than once");
 
         if (string.IsNullOrWhiteSpace(config.Backup.Path))
             throw new InvalidOperationException("Backup path is required");
@@ -76,5 +119,29 @@ public class ConfigurationService : IConfigurationService
 
         var sftp_password = Environment.GetEnvironmentVariable("PGDOCKER_SFTP_PASSWORD");
         if (!string.IsNullOrEmpty(sftp_password)) config.Sftp.Password = sftp_password;
+    }
+
+    /// <summary>Lets "postgres:" be a single mapping (old format) or a list of them.</summary>
+    private sealed class SingleOrListConverter : IYamlTypeConverter
+    {
+        public bool Accepts(Type type) => type == typeof(List<PostgresConfig>);
+
+        public object? ReadYaml(IParser parser, Type type, ObjectDeserializer rootDeserializer)
+        {
+            var list = new List<PostgresConfig>();
+            if (parser.Current is MappingStart)
+            {
+                list.Add((PostgresConfig)rootDeserializer(typeof(PostgresConfig))!);
+                return list;
+            }
+
+            parser.Consume<SequenceStart>();
+            while (!parser.TryConsume<SequenceEnd>(out _))
+                list.Add((PostgresConfig)rootDeserializer(typeof(PostgresConfig))!);
+            return list;
+        }
+
+        public void WriteYaml(IEmitter emitter, object? value, Type type, ObjectSerializer serializer) =>
+            serializer(value, type);
     }
 }

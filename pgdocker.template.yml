@@ -1,23 +1,30 @@
 # pgDocker configuration template.
 # Copy this file to pgdocker.yml (git-ignored) and edit it, or pass another file with -c.
 #
-# One file targets one PostgreSQL container. For several apps keep one file per app
-# (e.g. pgdocker.moneyflow.yml, pgdocker.stockflow.yml) and run:
-#   pgdocker backup -c pgdocker.moneyflow.yml -u
+# List every PostgreSQL container of this host under "postgres". Ports do not matter:
+# pgdocker runs pg_dump inside each container with "docker exec".
+#   pgdocker backup -u              backs up every container and uploads
+#   pgdocker backup -t stockflow-db backs up only that container
+#   pgdocker list                   lists backups of every container
+# Backups are kept per container: <backup.path>/<container>/ and <sftp.remotePath>/<container>/.
 
 postgres:
-  # Exact container name as shown by:  docker ps --format "{{.Names}}"
+  # container: exact name as shown by   docker ps --format "{{.Names}}"
+  #   docker run --name pg ...                            -> pg
+  #   Compose with container_name: moneyflow-db           -> moneyflow-db
+  #   Compose without container_name: <project>-<service>-<n>, project = folder of the
+  #   docker-compose.yml, e.g. moneyflow/ with service "db" -> moneyflow-db-1
   #
-  # Plain docker run:      docker run --name postgres ...          -> container: postgres
-  # Compose without container_name: names are <project>-<service>-<n>, where project
-  # defaults to the folder that holds docker-compose.yml:
-  #   moneyflow/docker-compose.yml with service "db"               -> container: moneyflow-db-1
-  # Compose with container_name: moneyflow-db                      -> container: moneyflow-db
-  container: postgres
+  # username: optional. When omitted it is read from the container's POSTGRES_USER
+  # (the one set in compose's environment), falling back to "postgres".
+  - container: moneyflow-db
+  - container: stockflow-db
+  - container: turnosflow-db
+    username: turnosflow
 
-  # Superuser of that container: the POSTGRES_USER of the image or of compose's environment.
-  # Check it with:  docker inspect <container> --format "{{range .Config.Env}}{{println .}}{{end}}"
-  username: postgres
+  # A single container can also be written without the list:
+  #   postgres:
+  #     container: postgres
 
 backup:
   # Local folder for backups. Relative paths are relative to where you run the command.

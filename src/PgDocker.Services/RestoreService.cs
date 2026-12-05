@@ -39,7 +39,9 @@ public class RestoreService : IRestoreService
 
             var config = await _configService.LoadConfigurationAsync(configPath);
             var containerName = config.Postgres.Container;
-            var username = config.Postgres.Username;
+            var username = string.IsNullOrWhiteSpace(config.Postgres.Username)
+                ? await _dockerService.GetPostgresUserAsync(containerName)
+                : config.Postgres.Username;
             var backupPath = config.Backup.Path;
 
             // Verify backup integrity

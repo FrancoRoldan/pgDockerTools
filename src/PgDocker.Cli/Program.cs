@@ -13,14 +13,22 @@ else if (args.Contains("-q") || args.Contains("--quiet"))
     minLevel = LogEventLevel.Warning;
 
 Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Is(minLevel)
-    .WriteTo.Console(outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+    .MinimumLevel.Is(minLevel < LogEventLevel.Information ? minLevel : LogEventLevel.Information)
+    .WriteTo.Console(
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss} [{Level:u3}] {Message:lj}{NewLine}{Exception}",
+        restrictedToMinimumLevel: minLevel)
+    // -q only quiets the console: unattended runs still need the full log. One file per day, last 30 kept.
+    .WriteTo.File(
+        Path.Combine(AppContext.BaseDirectory, "logs", "pgdocker-.log"),
+        rollingInterval: RollingInterval.Day,
+        retainedFileCountLimit: 30,
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
     .CreateLogger();
 
 services.AddSingleton(Log.Logger);
 services.AddScoped<IDockerService, DockerService>();
 services.AddScoped<IPostgresService, PostgresService>();
-services.AddScoped<IConfigurationService, ConfigurationService>();
+services.AddSingleton<IConfigurationService, ConfigurationService>();
 services.AddScoped<IHashService, HashService>();
 services.AddScoped<IManifestService, ManifestService>();
 services.AddScoped<ICompressionService, CompressionService>();
@@ -32,6 +40,19 @@ services.AddScoped<ISftpService, SftpService>();
 services.AddScoped<IRetentionService, RetentionService>();
 
 var serviceProvider = services.BuildServiceProvider();
+
+// -t <container> applies to every command, so it is taken out of args before the handlers parse theirs.
+var targetIndex = Array.FindIndex(args, a => a is "-t" or "--target");
+if (targetIndex >= 0)
+{
+    if (targetIndex + 1 >= args.Length)
+    {
+        Console.Error.WriteLine("✗ -t needs a container name, e.g. -t moneyflow-db");
+        return (int)PgDocker.Core.ExitCode.GeneralError;
+    }
+    serviceProvider.GetRequiredService<IConfigurationService>().Target = args[targetIndex + 1];
+    args = args.Where((_, i) => i != targetIndex && i != targetIndex + 1).ToArray();
+}
 
 try
 {
@@ -46,7 +67,7 @@ try
     switch (command)
     {
         case "backup":
-            await HandleBackup(args, serviceProvider.GetRequiredService<IBackupService>());
+            await HandleBackup(args, serviceProvider.GetRequiredService<IBackupService>(), serviceProvider.GetRequiredService<IConfigurationService>());
             return (int)PgDocker.Core.ExitCode.Success;
 
         case "restore":
@@ -74,7 +95,7 @@ try
             return (int)PgDocker.Core.ExitCode.Success;
 
         case "prune":
-            await HandlePrune(args, serviceProvider.GetRequiredService<IRetentionService>());
+            await HandlePrune(args, serviceProvider.GetRequiredService<IRetentionService>(), serviceProvider.GetRequiredService<IConfigurationService>());
             return (int)PgDocker.Core.ExitCode.Success;
 
         case "--help" or "-h" or "help":
@@ -116,6 +137,7 @@ void ShowHelp()
     Console.WriteLine();
     Console.WriteLine("Common Options:");
     Console.WriteLine("  -c, --config       Path to configuration file (default: pgdocker.yml)");
+    Console.WriteLine("  -t, --target       Container to work on (backup, prune and list run on all when omitted)");
     Console.WriteLine("  -v, --verbose      Show detailed debug logs");
     Console.WriteLine("  -q, --quiet        Suppress non-critical logs");
     Console.WriteLine();
@@ -139,7 +161,13 @@ void ShowHelp()
     Console.WriteLine("  --dry-run          Show what would be deleted without deleting");
 }
 
-async Task HandleBackup(string[] args, IBackupService backupService)
+// The containers a command runs on: the one given with -t, else every configured one.
+async Task<List<string>> ResolveTargets(IConfigurationService configService, string configPath) =>
+    configService.Target != null
+        ? new List<string> { configService.Target }
+        : (await configService.LoadTargetsAsync(configPath)).Select(t => t.Container).ToList();
+
+async Task HandleBackup(string[] args, IBackupService backupService, IConfigurationService configService)
 {
     var configPath = "pgdocker.yml";
     var upload = false;
@@ -171,23 +199,50 @@ async Task HandleBackup(string[] args, IBackupService backupService)
         }
     }
 
+    List<string> targets;
     try
     {
-        var backupPath = await backupService.ExecuteBackupAsync(configPath, upload, prune, string.IsNullOrEmpty(databaseName) ? null : databaseName);
-        Console.WriteLine($"✓ Backup created at: {backupPath}");
-    }
-    catch (PgDocker.Core.PostBackupStepException ex)
-    {
-        Console.WriteLine($"✓ Backup created at: {ex.BackupPath}");
-        Console.Error.WriteLine($"✗ {ex.Message}");
-        Environment.Exit((int)ex.ExitCode);
+        targets = await ResolveTargets(configService, configPath);
     }
     catch (Exception ex)
     {
-        Log.Error(ex, "Backup failed");
-        Console.Error.WriteLine($"✗ Backup failed: {ex.Message}");
-        Environment.Exit((int)PgDocker.Core.ExitCode.BackupFailed);
+        Console.Error.WriteLine($"✗ {ex.Message}");
+        Environment.Exit((int)PgDocker.Core.ExitCode.ConfigurationError);
+        return;
     }
+
+    if (!string.IsNullOrEmpty(databaseName) && targets.Count > 1)
+    {
+        Console.Error.WriteLine("✗ -d needs -t when several containers are configured, e.g. -t moneyflow-db -d moneyflow");
+        Environment.Exit((int)PgDocker.Core.ExitCode.GeneralError);
+    }
+
+    // One failing container must not stop the others; the exit code reports the first failure.
+    PgDocker.Core.ExitCode? failure = null;
+    foreach (var target in targets)
+    {
+        configService.Target = target;
+        try
+        {
+            var backupPath = await backupService.ExecuteBackupAsync(configPath, upload, prune, string.IsNullOrEmpty(databaseName) ? null : databaseName);
+            Console.WriteLine($"✓ {target}: backup created at {backupPath}");
+        }
+        catch (PgDocker.Core.PostBackupStepException ex)
+        {
+            Console.WriteLine($"✓ {target}: backup created at {ex.BackupPath}");
+            Console.Error.WriteLine($"✗ {target}: {ex.Message}");
+            failure ??= ex.ExitCode;
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Backup failed for {Container}", target);
+            Console.Error.WriteLine($"✗ {target}: backup failed: {ex.Message}");
+            failure ??= PgDocker.Core.ExitCode.BackupFailed;
+        }
+    }
+
+    if (failure != null)
+        Environment.Exit((int)failure);
 }
 
 async Task HandleRestore(string[] args, IRestoreService restoreService)
@@ -307,23 +362,28 @@ async Task HandleList(string[] args, IBackupLocatorService locator, IConfigurati
 
     try
     {
-        var config = await configService.LoadConfigurationAsync(configPath);
-        var backups = await locator.ListBackupsAsync(config.Backup.Path);
-
-        if (backups.Count == 0)
+        foreach (var target in await ResolveTargets(configService, configPath))
         {
-            Console.WriteLine("No backups found");
-            return;
-        }
+            configService.Target = target;
+            var config = await configService.LoadConfigurationAsync(configPath);
+            var backups = await locator.ListBackupsAsync(config.Backup.Path);
 
-        Console.WriteLine($"\n{"Name",-20} {"CreatedAt",-20} {"Size",-10} {"Compressed"}");
-        Console.WriteLine(new string('-', 60));
+            Console.WriteLine($"\n{target}");
+            if (backups.Count == 0)
+            {
+                Console.WriteLine("  No backups found");
+                continue;
+            }
 
-        foreach (var backup in backups)
-        {
-            var sizeStr = FormatBytes(backup.SizeBytes);
-            var compressedStr = backup.IsCompressed ? "Yes" : "No";
-            Console.WriteLine($"{backup.Name,-20} {backup.CreatedAt:yyyy-MM-dd HH:mm:ss,-20} {sizeStr,-10} {compressedStr}");
+            Console.WriteLine($"  {"Name",-20} {"CreatedAt",-20} {"Size",-10} {"Compressed"}");
+            Console.WriteLine("  " + new string('-', 60));
+
+            foreach (var backup in backups)
+            {
+                var sizeStr = FormatBytes(backup.SizeBytes);
+                var compressedStr = backup.IsCompressed ? "Yes" : "No";
+                Console.WriteLine($"  {backup.Name,-20} {backup.CreatedAt.ToString("yyyy-MM-dd HH:mm:ss"),-20} {sizeStr,-10} {compressedStr}");
+            }
         }
     }
     catch (Exception ex)
@@ -389,7 +449,7 @@ async Task HandleInfo(string[] args, IBackupLocatorService locator, IManifestSer
     }
 }
 
-async Task HandlePrune(string[] args, IRetentionService retentionService)
+async Task HandlePrune(string[] args, IRetentionService retentionService, IConfigurationService configService)
 {
     var configPath = "pgdocker.yml";
     var dryRun = false;
@@ -409,16 +469,37 @@ async Task HandlePrune(string[] args, IRetentionService retentionService)
         }
     }
 
+    List<string> targets;
     try
     {
-        await retentionService.PruneBackupsAsync(configPath, dryRun);
+        targets = await ResolveTargets(configService, configPath);
     }
     catch (Exception ex)
     {
-        Log.Error(ex, "Prune failed");
-        Console.Error.WriteLine($"✗ Prune failed: {ex.Message}");
-        Environment.Exit((int)PgDocker.Core.ExitCode.RetentionFailed);
+        Console.Error.WriteLine($"✗ {ex.Message}");
+        Environment.Exit((int)PgDocker.Core.ExitCode.ConfigurationError);
+        return;
     }
+
+    var failed = false;
+    foreach (var target in targets)
+    {
+        configService.Target = target;
+        Console.WriteLine($"\n{target}");
+        try
+        {
+            await retentionService.PruneBackupsAsync(configPath, dryRun);
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Prune failed for {Container}", target);
+            Console.Error.WriteLine($"✗ {target}: prune failed: {ex.Message}");
+            failed = true;
+        }
+    }
+
+    if (failed)
+        Environment.Exit((int)PgDocker.Core.ExitCode.RetentionFailed);
 }
 
 async Task HandleUpload(string[] args, ISftpService sftpService, IConfigurationService configService, IBackupLocatorService backupLocator)

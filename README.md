@@ -82,6 +82,8 @@ pgdocker list
 
 To update, `git pull` and run the same command again: the binary is replaced and your `pgdocker.yml` is kept.
 
+Logs are written to `logs/pgdocker-YYYYMMDD.log` next to the binary (one file per day, last 30 kept). `-q` only quiets the console; the file always gets the full log.
+
 ### Build from Source
 
 Prerequisites for development:
@@ -245,6 +247,18 @@ dotnet run --project src/PgDocker.Cli -- backup --quiet
 ```
 
 ### Configuration
+
+One file can list every PostgreSQL container of the host; ports don't matter because pgdocker runs `pg_dump` inside each container:
+
+```yaml
+postgres:
+  - container: moneyflow-db      # username read from the container's POSTGRES_USER
+  - container: stockflow-db
+  - container: turnosflow-db
+    username: turnosflow         # only needed when it differs
+```
+
+`backup`, `prune` and `list` run on every container unless you pass `-t <container>`; `restore`, `verify`, `info`, `upload` and `download` need `-t` when more than one is configured. If one container fails the others still run, and the exit code reports the failure. Backups are kept per container: `<backup.path>/<container>/` locally and `<remotePath>/<container>/` on the SFTP server. The old single-container form (`postgres:` with `container:` directly under it) still works.
 
 SFTP settings can be overridden with environment variables: `PGDOCKER_SFTP_HOST`, `PGDOCKER_SFTP_USER`, `PGDOCKER_SFTP_PRIVATE_KEY`, `PGDOCKER_SFTP_PASSWORD`. Prefer `PGDOCKER_SFTP_PASSWORD` over writing the password in the file.
 

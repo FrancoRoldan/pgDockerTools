@@ -49,7 +49,6 @@ public class BackupService : IBackupService
 
             var config = await _configService.LoadConfigurationAsync(configPath);
             var containerName = config.Postgres.Container;
-            var username = config.Postgres.Username;
             var backupPath = config.Backup.Path;
 
             // Ensure backup directory exists
@@ -78,6 +77,10 @@ public class BackupService : IBackupService
             }
 
             _logger.Information("Container {Container} is running", containerName);
+
+            var username = string.IsNullOrWhiteSpace(config.Postgres.Username)
+                ? await _dockerService.GetPostgresUserAsync(containerName)
+                : config.Postgres.Username;
 
             // Get PostgreSQL version
             var pgVersion = await _postgresService.GetPostgresVersionAsync(containerName, username);

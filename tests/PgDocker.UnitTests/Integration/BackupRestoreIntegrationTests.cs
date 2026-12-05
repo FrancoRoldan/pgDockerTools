@@ -47,7 +47,7 @@ retention:
         services.AddSingleton(Log.Logger);
         services.AddScoped<IDockerService, DockerService>();
         services.AddScoped<IPostgresService, PostgresService>();
-        services.AddScoped<IConfigurationService, ConfigurationService>();
+        services.AddSingleton<IConfigurationService, ConfigurationService>();
         services.AddScoped<IHashService, HashService>();
         services.AddScoped<IManifestService, ManifestService>();
         services.AddScoped<ICompressionService, CompressionService>();
@@ -89,9 +89,11 @@ retention:
         var verifyService = _serviceProvider.GetRequiredService<IVerifyService>();
         var locatorService = _serviceProvider.GetRequiredService<IBackupLocatorService>();
 
-        await backupService.ExecuteBackupAsync(_configPath, upload: false, prune: false);
+        var backupPath = await backupService.ExecuteBackupAsync(_configPath, upload: false, prune: false);
 
-        var backups = await locatorService.ListBackupsAsync(_tempBackupPath);
+        // Backups live under <backup.path>/<container>/
+        var containerDir = Path.GetDirectoryName(backupPath)!;
+        var backups = await locatorService.ListBackupsAsync(containerDir);
         Assert.NotEmpty(backups);
 
         var backupName = backups[0].Name;
@@ -107,11 +109,12 @@ retention:
         var verifyService = _serviceProvider.GetRequiredService<IVerifyService>();
         var locatorService = _serviceProvider.GetRequiredService<IBackupLocatorService>();
 
-        await backupService.ExecuteBackupAsync(_configPath, upload: false, prune: false);
+        var backupPath = await backupService.ExecuteBackupAsync(_configPath, upload: false, prune: false);
 
-        var backups = await locatorService.ListBackupsAsync(_tempBackupPath);
+        var containerDir = Path.GetDirectoryName(backupPath)!;
+        var backups = await locatorService.ListBackupsAsync(containerDir);
         var backupName = backups[0].Name;
-        var backupDir = await locatorService.ResolveBackupDirectoryAsync(_tempBackupPath, backupName);
+        var backupDir = await locatorService.ResolveBackupDirectoryAsync(containerDir, backupName);
 
         var dumpFiles = Directory.GetFiles(backupDir, "*.dump");
         if (dumpFiles.Length > 0)

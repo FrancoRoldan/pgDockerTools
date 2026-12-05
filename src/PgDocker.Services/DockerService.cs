@@ -38,6 +38,20 @@ public class DockerService : IDockerService
         return output.Split('\n', StringSplitOptions.TrimEntries).Contains(containerName);
     }
 
+    public async Task<string> GetPostgresUserAsync(string containerName)
+    {
+        try
+        {
+            var user = await ExecuteCommandAndGetOutputAsync(containerName, "printenv", new[] { "POSTGRES_USER" });
+            return string.IsNullOrWhiteSpace(user) ? "postgres" : user;
+        }
+        catch (InvalidOperationException)
+        {
+            // printenv exits non-zero when the variable is unset: the image default applies.
+            return "postgres";
+        }
+    }
+
     public async Task<bool> ContainerIsRunningAsync(string containerName)
     {
         var output = await ExecuteCommandAndGetOutputAsync("docker", new[] { "ps", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
