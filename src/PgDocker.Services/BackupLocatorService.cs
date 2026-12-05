@@ -101,7 +101,8 @@ public class BackupLocatorService : IBackupLocatorService
 
         if (File.Exists(zipPath))
         {
-            await _compressionService.ExtractArchiveAsync(zipPath, backupPath);
+            // .zip entries are flat (no top-level folder), unlike .tar.gz
+            await _compressionService.ExtractArchiveAsync(zipPath, dirPath);
             return dirPath;
         }
 

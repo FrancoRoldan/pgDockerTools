@@ -55,6 +55,8 @@ retention:
         services.AddScoped<IBackupService, BackupService>();
         services.AddScoped<IVerifyService, VerifyService>();
         services.AddScoped<IRestoreService, RestoreService>();
+        services.AddScoped<ISftpService, SftpService>();
+        services.AddScoped<IRetentionService, RetentionService>();
 
         _serviceProvider = services.BuildServiceProvider();
     }

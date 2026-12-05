@@ -1,6 +1,6 @@
 postgres:
-  container: postgres
-  username: franco
+  container: stockflow
+  username: stockflow
 
 backup:
   path: ./backups
@@ -15,10 +15,10 @@ retention:
   remoteDays: 90
 
 sftp:
-  enabled: false
-  host: backup.example.com
+  enabled: true
+  host: franco-pc
   port: 22
-  username: backup
-  remotePath: /backups/postgres
+  username: franco
+  remotePath: /C:/Users/usuario/Documents/backups
   authentication: key
-  privateKey: ~/.ssh/backup_ed25519
+  privateKey: ~/.ssh/id_rsa

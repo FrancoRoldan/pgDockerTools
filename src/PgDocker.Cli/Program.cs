@@ -176,6 +176,12 @@ async Task HandleBackup(string[] args, IBackupService backupService)
         var backupPath = await backupService.ExecuteBackupAsync(configPath, upload, prune, string.IsNullOrEmpty(databaseName) ? null : databaseName);
         Console.WriteLine($"✓ Backup created at: {backupPath}");
     }
+    catch (PgDocker.Core.PostBackupStepException ex)
+    {
+        Console.WriteLine($"✓ Backup created at: {ex.BackupPath}");
+        Console.Error.WriteLine($"✗ {ex.Message}");
+        Environment.Exit((int)ex.ExitCode);
+    }
     catch (Exception ex)
     {
         Log.Error(ex, "Backup failed");

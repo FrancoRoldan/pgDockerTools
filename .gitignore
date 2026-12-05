@@ -31,3 +31,6 @@ Thumbs.db
 
 # Backups (generated data, not code)
 backups/
+
+# Local configuration (copy pgdocker.template.yml)
+pgdocker.yml

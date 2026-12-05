@@ -1,0 +1,62 @@
+# pgDocker configuration template.
+# Copy this file to pgdocker.yml (git-ignored) and edit it, or pass another file with -c.
+#
+# One file targets one PostgreSQL container. For several apps keep one file per app
+# (e.g. pgdocker.moneyflow.yml, pgdocker.stockflow.yml) and run:
+#   pgdocker backup -c pgdocker.moneyflow.yml -u
+
+postgres:
+  # Exact container name as shown by:  docker ps --format "{{.Names}}"
+  #
+  # Plain docker run:      docker run --name postgres ...          -> container: postgres
+  # Compose without container_name: names are <project>-<service>-<n>, where project
+  # defaults to the folder that holds docker-compose.yml:
+  #   moneyflow/docker-compose.yml with service "db"               -> container: moneyflow-db-1
+  # Compose with container_name: moneyflow-db                      -> container: moneyflow-db
+  container: postgres
+
+  # Superuser of that container: the POSTGRES_USER of the image or of compose's environment.
+  # Check it with:  docker inspect <container> --format "{{range .Config.Env}}{{println .}}{{end}}"
+  username: postgres
+
+backup:
+  # Local folder for backups. Relative paths are relative to where you run the command.
+  path: ./backups
+  # .zip on Windows, .tar.gz on Linux/macOS
+  compression: true
+  verify: true
+  excludeDatabases:
+    - template0
+    - template1
+
+retention:
+  # prune deletes local backups older than localDays and, when sftp is enabled,
+  # remote backups older than remoteDays.
+  localDays: 30
+  remoteDays: 90
+
+sftp:
+  enabled: false
+  host: backup.example.com
+  port: 22
+  username: backup
+
+  # Folder on the server; created if missing. Each backup goes to <remotePath>/<backup-name>/.
+  #   Linux server:                  /home/backup/postgres
+  #   Windows server (OpenSSH):      /C:/Users/usuario/Documents/backups
+  #   Relative to the user's home:   backups
+  remotePath: /home/backup/postgres
+
+  # Option 1: SSH key (recommended)
+  authentication: key
+  privateKey: ~/.ssh/id_rsa
+
+  # Option 2: username + password. Comment out option 1 and uncomment these:
+  # authentication: password
+  # password: change-me
+  # Better: leave password out of the file and set the environment variable instead:
+  #   Windows (PowerShell):  $env:PGDOCKER_SFTP_PASSWORD = "..."
+  #   Linux / macOS:         export PGDOCKER_SFTP_PASSWORD="..."
+  #
+  # host, username and privateKey can also be overridden with
+  # PGDOCKER_SFTP_HOST, PGDOCKER_SFTP_USER and PGDOCKER_SFTP_PRIVATE_KEY.

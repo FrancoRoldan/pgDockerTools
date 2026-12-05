@@ -51,7 +51,6 @@ A cross-platform CLI tool for managing PostgreSQL backups running in Docker cont
 ### Upcoming Features
 
 - 🔄 **Scheduled backups** (via cron/Task Scheduler)
-- 🔄 **Environment variable support for passwords** (secure storage)
 
 ## Quick Start
 
@@ -62,25 +61,26 @@ A cross-platform CLI tool for managing PostgreSQL backups running in Docker cont
 
 ### Installation
 
-Download the published binary from releases or build it yourself:
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) to build. No admin rights needed. From the repo root:
 
+**Windows**
 ```powershell
-# Create installation directory
-mkdir "C:\Program Files\pgdocker"
-
-# Copy binary and configuration
-Copy-Item "src\PgDocker.Cli\bin\Release\net10.0\win-x64\publish\*" "C:\Program Files\pgdocker" -Recurse -Force
-
-# Add to PATH (permanent)
-[Environment]::SetEnvironmentVariable("PATH", $env:PATH + ";C:\Program Files\pgdocker", "User")
+powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Then close and reopen your terminal. Now you can use `pgdocker` globally:
+**Linux**
+```bash
+sh install.sh
+```
+
+This builds a single self-contained binary, installs it to `%LOCALAPPDATA%\Programs\pgdocker` (Windows) or `~/.local/share/pgdocker` (Linux), adds it to your user PATH and creates `pgdocker.yml` next to it from `pgdocker.template.yml`. Edit that file, open a new terminal and run:
 
 ```bash
 pgdocker backup
 pgdocker list
 ```
+
+To update, `git pull` and run the same command again: the binary is replaced and your `pgdocker.yml` is kept.
 
 ### Build from Source
 
@@ -246,7 +246,11 @@ dotnet run --project src/PgDocker.Cli -- backup --quiet
 
 ### Configuration
 
-Create a `pgdocker.yml` file. The CLI looks for it in this order:
+SFTP settings can be overridden with environment variables: `PGDOCKER_SFTP_HOST`, `PGDOCKER_SFTP_USER`, `PGDOCKER_SFTP_PRIVATE_KEY`, `PGDOCKER_SFTP_PASSWORD`. Prefer `PGDOCKER_SFTP_PASSWORD` over writing the password in the file.
+
+On the SFTP server each backup is stored as `<remotePath>/<backup-name>/` (archive or dump files, plus `manifest.json` and `sha256.txt`). `download` checks the SHA-256 checksums after downloading. `prune` also deletes remote backups older than `retention.remoteDays` when SFTP is enabled.
+
+Copy `pgdocker.template.yml` to `pgdocker.yml` (the latter is git-ignored) and edit it. The CLI looks for it in this order:
 1. Current working directory (`pgdocker.yml`)
 2. Directory of the executable (useful when installed globally)
 3. Custom path with `-c` flag: `pgdocker backup -c /path/to/config.yml`
@@ -349,7 +353,7 @@ pgdocker/
 │   └── PgDocker.Cli/            # CLI entry point
 ├── tests/
 │   └── PgDocker.UnitTests/      # Unit tests
-└── pgdocker.yml                 # Configuration template
+└── pgdocker.template.yml        # Configuration template (copy to pgdocker.yml)
 ```
 
 ### Running Tests

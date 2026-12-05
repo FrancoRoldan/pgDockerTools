@@ -34,13 +34,15 @@ public class DockerService : IDockerService
     public async Task<bool> ContainerExistsAsync(string containerName)
     {
         var output = await ExecuteCommandAndGetOutputAsync("docker", new[] { "ps", "-a", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
-        return !string.IsNullOrWhiteSpace(output) && output.Contains(containerName);
+        // docker's name filter matches substrings (e.g. "stockflow" matches "stockflow-app"), so compare exact names.
+        return output.Split('\n', StringSplitOptions.TrimEntries).Contains(containerName);
     }
 
     public async Task<bool> ContainerIsRunningAsync(string containerName)
     {
         var output = await ExecuteCommandAndGetOutputAsync("docker", new[] { "ps", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
-        return !string.IsNullOrWhiteSpace(output) && output.Contains(containerName);
+        // docker's name filter matches substrings (e.g. "stockflow" matches "stockflow-app"), so compare exact names.
+        return output.Split('\n', StringSplitOptions.TrimEntries).Contains(containerName);
     }
 
     public async Task<Stream> ExecuteCommandAsync(string containerName, string command, string[] args)

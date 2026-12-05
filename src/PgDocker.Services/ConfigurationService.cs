@@ -73,5 +73,8 @@ public class ConfigurationService : IConfigurationService
         if (!string.IsNullOrEmpty(sftp_host)) config.Sftp.Host = sftp_host;
         if (!string.IsNullOrEmpty(sftp_user)) config.Sftp.Username = sftp_user;
         if (!string.IsNullOrEmpty(sftp_key)) config.Sftp.PrivateKey = sftp_key;
+
+        var sftp_password = Environment.GetEnvironmentVariable("PGDOCKER_SFTP_PASSWORD");
+        if (!string.IsNullOrEmpty(sftp_password)) config.Sftp.Password = sftp_password;
     }
 }

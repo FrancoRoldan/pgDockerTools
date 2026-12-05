@@ -4,23 +4,29 @@ using PgDocker.Core.Interfaces;
 using PgDocker.Core.Models;
 using Renci.SshNet;
 using Serilog;
+using System.Globalization;
 
 public class SftpService : ISftpService
 {
     private readonly IConfigurationService _configService;
-    private readonly IBackupLocatorService _backupLocator;
+    private readonly ICompressionService _compressionService;
+    private readonly IVerifyService _verifyService;
     private readonly ILogger _logger;
 
     public SftpService(
         IConfigurationService configService,
-        IBackupLocatorService backupLocator,
+        ICompressionService compressionService,
+        IVerifyService verifyService,
         ILogger logger)
     {
         _configService = configService;
-        _backupLocator = backupLocator;
+        _compressionService = compressionService;
+        _verifyService = verifyService;
         _logger = logger;
     }
 
+    // Remote layout: <remotePath>/<backupName>/ holds manifest.json, sha256.txt and either the
+    // archive (<backupName>.zip|.tar.gz) when compressed, or the loose .dump/.sql files otherwise.
     public async Task UploadBackupAsync(string backupPath, string? configPath = null)
     {
         configPath ??= "pgdocker.yml";
@@ -34,158 +40,58 @@ public class SftpService : ISftpService
         _logger.Information("Starting SFTP upload for {BackupPath}", backupPath);
 
         var backupName = new DirectoryInfo(backupPath).Name;
-        var parentDir = Path.GetDirectoryName(backupPath);
-        var compressedFileWithZip = Path.Combine(parentDir ?? "", backupName + ".zip");
-        var compressedFileWithTarGz = Path.Combine(parentDir ?? "", backupName + ".tar.gz");
+        var archive = FindLocalArchive(Path.GetDirectoryName(Path.GetFullPath(backupPath))!, backupName);
 
-        string? compressedFile = null;
-        if (File.Exists(compressedFileWithZip))
-            compressedFile = compressedFileWithZip;
-        else if (File.Exists(compressedFileWithTarGz))
-            compressedFile = compressedFileWithTarGz;
-
-        var isCompressed = compressedFile != null;
-
-        using (var client = CreateSftpClient(config.Sftp))
-        {
-            client.Connect();
-            _logger.Information("Connected to SFTP server {Host}:{Port}", config.Sftp.Host, config.Sftp.Port);
-
-            EnsureRemoteDirectory(client, config.Sftp.RemotePath);
-
-            if (isCompressed && compressedFile != null)
-            {
-                var fileName = Path.GetFileName(compressedFile);
-                var fileInfo = new FileInfo(compressedFile);
-                var fileSize = fileInfo.Length;
-                var remotePath = Path.Combine(config.Sftp.RemotePath, fileName)
-                    .Replace("\\", "/");
-
-                _logger.Information("Uploading compressed backup: {LocalPath} ({SizeKB}KB) exists: {Exists}",
-                    fileInfo.FullName, fileSize / 1024, fileInfo.Exists);
-                _logger.Debug("Remote destination: {RemotePath}", remotePath);
-
-                using (var fileStream = new FileStream(compressedFile, FileMode.Open, FileAccess.Read))
-                {
-                    try
-                    {
-                        client.UploadFile(fileStream, remotePath);
-                        _logger.Information("Successfully uploaded {FileName} ({SizeKB}KB) to {RemotePath}",
-                            fileName, fileSize / 1024, remotePath);
-
-                        try
-                        {
-                            if (client.Exists(remotePath))
-                            {
-                                var attributes = client.GetAttributes(remotePath);
-                                _logger.Information("Verified remote file exists: {RemotePath} (size: {RemoteSizeKB}KB)",
-                                    remotePath, attributes.Size / 1024);
-                            }
-                            else
-                            {
-                                _logger.Warning("Remote file verification failed: {RemotePath} does not exist on server", remotePath);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.Warning(ex, "Could not verify remote file: {RemotePath}", remotePath);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Error(ex, "Failed to upload {FileName} to {RemotePath}", fileName, remotePath);
-                        throw;
-                    }
-                }
-            }
-
-            var remoteBackupDir = Path.Combine(config.Sftp.RemotePath, backupName).Replace("\\", "/");
-            EnsureRemoteDirectory(client, remoteBackupDir);
-
-            var sqlFilesToUpload = Directory.GetFiles(backupPath).Where(f =>
+        var filesToUpload = new List<string>();
+        if (archive != null)
+            filesToUpload.Add(archive);
+        else
+            filesToUpload.AddRange(Directory.GetFiles(backupPath).Where(f =>
                 f.EndsWith(".sql", StringComparison.OrdinalIgnoreCase) ||
-                f.EndsWith(".dump", StringComparison.OrdinalIgnoreCase)).ToList();
+                f.EndsWith(".dump", StringComparison.OrdinalIgnoreCase)));
 
-            foreach (var file in sqlFilesToUpload)
-            {
-                var fileName = Path.GetFileName(file);
-                var fileSize = new FileInfo(file).Length;
-                var remotePath = Path.Combine(remoteBackupDir, fileName).Replace("\\", "/");
-
-                _logger.Debug("Uploading {FileName} ({SizeKB}KB) to {RemotePath}", fileName, fileSize / 1024, remotePath);
-                using (var fileStream = new FileStream(file, FileMode.Open, FileAccess.Read))
-                {
-                    try
-                    {
-                        client.UploadFile(fileStream, remotePath);
-                        _logger.Information("Successfully uploaded {FileName} ({SizeKB}KB) to {RemotePath}",
-                            fileName, fileSize / 1024, remotePath);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Error(ex, "Failed to upload {FileName} to {RemotePath}", fileName, remotePath);
-                        throw;
-                    }
-                }
-            }
-
-            var manifestFile = Path.Combine(backupPath, "manifest.json");
-            if (File.Exists(manifestFile))
-            {
-                var remoteManifest = Path.Combine(config.Sftp.RemotePath, backupName, "manifest.json")
-                    .Replace("\\", "/");
-                var remoteDir = Path.GetDirectoryName(remoteManifest)?.Replace("\\", "/") ?? config.Sftp.RemotePath;
-                EnsureRemoteDirectory(client, remoteDir);
-
-                using (var fileStream = new FileStream(manifestFile, FileMode.Open, FileAccess.Read))
-                {
-                    try
-                    {
-                        client.UploadFile(fileStream, remoteManifest);
-                        _logger.Information("Successfully uploaded manifest to {RemotePath}", remoteManifest);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Error(ex, "Failed to upload manifest to {RemotePath}", remoteManifest);
-                        throw;
-                    }
-                }
-            }
-
-            var sha256File = Path.Combine(backupPath, "sha256.txt");
-            if (File.Exists(sha256File))
-            {
-                var remoteSha = Path.Combine(config.Sftp.RemotePath, backupName, "sha256.txt")
-                    .Replace("\\", "/");
-                var remoteDir = Path.GetDirectoryName(remoteSha)?.Replace("\\", "/") ?? config.Sftp.RemotePath;
-                EnsureRemoteDirectory(client, remoteDir);
-
-                using (var fileStream = new FileStream(sha256File, FileMode.Open, FileAccess.Read))
-                {
-                    try
-                    {
-                        client.UploadFile(fileStream, remoteSha);
-                        _logger.Information("Successfully uploaded checksum to {RemotePath}", remoteSha);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Error(ex, "Failed to upload checksum to {RemotePath}", remoteSha);
-                        throw;
-                    }
-                }
-            }
-
-            try
-            {
-                client.Disconnect();
-                _logger.Debug("SFTP connection closed gracefully");
-            }
-            catch (Exception ex)
-            {
-                _logger.Warning(ex, "Error closing SFTP connection");
-            }
+        foreach (var metaFile in new[] { "manifest.json", "sha256.txt" })
+        {
+            var path = Path.Combine(backupPath, metaFile);
+            if (File.Exists(path))
+                filesToUpload.Add(path);
         }
 
+        using var client = CreateSftpClient(config.Sftp);
+        client.Connect();
+        _logger.Information("Connected to SFTP server {Host}:{Port}", config.Sftp.Host, config.Sftp.Port);
+
+        var remoteBackupDir = RemoteCombine(config.Sftp.RemotePath, backupName);
+        EnsureRemoteDirectory(client, remoteBackupDir);
+
+        foreach (var file in filesToUpload)
+        {
+            var fileName = Path.GetFileName(file);
+            var fileSize = new FileInfo(file).Length;
+            var remotePath = RemoteCombine(remoteBackupDir, fileName);
+
+            using (var fileStream = File.OpenRead(file))
+            {
+                try
+                {
+                    client.UploadFile(fileStream, remotePath);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "Failed to upload {FileName} to {RemotePath}", fileName, remotePath);
+                    throw;
+                }
+            }
+
+            var remoteSize = client.GetAttributes(remotePath).Size;
+            if (remoteSize != fileSize)
+                throw new InvalidOperationException(
+                    $"Remote size mismatch for {remotePath}: local {fileSize} bytes, remote {remoteSize} bytes");
+
+            _logger.Information("Uploaded {FileName} ({SizeKB}KB) to {RemotePath}", fileName, fileSize / 1024, remotePath);
+        }
+
+        client.Disconnect();
         _logger.Information("SFTP upload completed successfully");
     }
 
@@ -201,42 +107,128 @@ public class SftpService : ISftpService
 
         _logger.Information("Starting SFTP download for {BackupName}", backupName);
 
-        var localBackupPath = Path.Combine(config.Backup.Path, backupName);
+        var localRoot = config.Backup.Path;
+        var localBackupPath = Path.Combine(localRoot, backupName);
         Directory.CreateDirectory(localBackupPath);
+        string? archive = null;
 
         using (var client = CreateSftpClient(config.Sftp))
         {
             client.Connect();
             _logger.Information("Connected to SFTP server {Host}:{Port}", config.Sftp.Host, config.Sftp.Port);
 
-            var remoteBackupPath = Path.Combine(config.Sftp.RemotePath, backupName).Replace("\\", "/");
+            var remoteBackupPath = RemoteCombine(config.Sftp.RemotePath, backupName);
+            if (!client.Exists(remoteBackupPath))
+                throw new InvalidOperationException($"Backup not found on SFTP server: {remoteBackupPath}");
 
-            // List files in remote backup directory
-            var remoteFiles = client.ListDirectory(remoteBackupPath);
-            var filesToDownload = remoteFiles
-                .Where(f => !f.IsDirectory && (f.Name.EndsWith(".zip") || f.Name.EndsWith(".tar.gz") ||
-                    f.Name == "manifest.json" || f.Name == "sha256.txt"))
-                .ToList();
-
-            if (!filesToDownload.Any())
+            var remoteFiles = client.ListDirectory(remoteBackupPath).Where(f => f.IsRegularFile).ToList();
+            if (remoteFiles.Count == 0)
                 throw new InvalidOperationException($"No backup files found in remote path {remoteBackupPath}");
 
-            foreach (var file in filesToDownload)
+            foreach (var file in remoteFiles)
             {
-                var remotePath = Path.Combine(remoteBackupPath, file.Name).Replace("\\", "/");
-                var localPath = Path.Combine(localBackupPath, file.Name);
+                var isArchive = IsArchive(file.Name);
+                // Archives live next to the backup directory locally, as the backup command leaves them.
+                var localPath = Path.Combine(isArchive ? localRoot : localBackupPath, file.Name);
+                if (isArchive)
+                    archive = localPath;
 
                 using (var fileStream = new FileStream(localPath, FileMode.Create, FileAccess.Write))
                 {
-                    client.DownloadFile(remotePath, fileStream);
-                    _logger.Information("Downloaded {FileName} from {RemotePath}", file.Name, remotePath);
+                    client.DownloadFile(file.FullName, fileStream);
                 }
+                _logger.Information("Downloaded {FileName} from {RemotePath}", file.Name, file.FullName);
             }
 
             client.Disconnect();
         }
 
+        if (archive != null)
+        {
+            // .zip entries are flat; .tar.gz entries are prefixed with the backup directory name.
+            var target = archive.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? localBackupPath : localRoot;
+            await _compressionService.ExtractArchiveAsync(archive, target);
+            _logger.Information("Extracted {Archive}", archive);
+        }
+
+        if (!await _verifyService.VerifyBackupAsync(configPath, backupName))
+            throw new InvalidOperationException($"Downloaded backup {backupName} failed integrity verification");
+
         _logger.Information("SFTP download completed successfully to {LocalPath}", localBackupPath);
+    }
+
+    public async Task<int> PruneRemoteBackupsAsync(string configPath, bool dryRun = false)
+    {
+        var config = await _configService.LoadConfigurationAsync(configPath);
+        ValidateSftpConfig(config.Sftp);
+
+        var cutoff = DateTime.UtcNow.AddDays(-config.Retention.RemoteDays);
+        _logger.Information("Remote retention: keep backups from last {Days} days (cutoff: {CutoffDate})",
+            config.Retention.RemoteDays, cutoff);
+
+        using var client = CreateSftpClient(config.Sftp);
+        client.Connect();
+
+        if (!client.Exists(config.Sftp.RemotePath))
+            return 0;
+
+        var deleted = 0;
+        foreach (var entry in client.ListDirectory(config.Sftp.RemotePath))
+        {
+            // Directories are the current layout; loose archives in the root are the old layout.
+            var name = entry.IsDirectory ? entry.Name : StripArchiveExtension(entry.Name);
+            if (name == null || !DateTime.TryParseExact(name, "yyyyMMdd_HHmmss", null,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var createdAt))
+                continue;
+            if (createdAt >= cutoff)
+                continue;
+
+            Console.WriteLine($"  [remote] {entry.Name} ({createdAt:yyyy-MM-dd HH:mm:ss})");
+            if (!dryRun)
+            {
+                if (entry.IsDirectory)
+                    DeleteRemoteDirectory(client, entry.FullName);
+                else
+                    client.DeleteFile(entry.FullName);
+                _logger.Information("Deleted remote backup {RemotePath}", entry.FullName);
+            }
+            deleted++;
+        }
+
+        client.Disconnect();
+        return deleted;
+    }
+
+    private static string? FindLocalArchive(string parentDir, string backupName) =>
+        new[] { ".zip", ".tar.gz" }
+            .Select(ext => Path.Combine(parentDir, backupName + ext))
+            .FirstOrDefault(File.Exists);
+
+    private static bool IsArchive(string fileName) => StripArchiveExtension(fileName) != null;
+
+    private static string? StripArchiveExtension(string fileName)
+    {
+        if (fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            return fileName[..^4];
+        if (fileName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
+            return fileName[..^7];
+        return null;
+    }
+
+    private static string RemoteCombine(string a, string b) => a.TrimEnd('/') + "/" + b;
+
+    private void DeleteRemoteDirectory(SftpClient client, string path)
+    {
+        foreach (var entry in client.ListDirectory(path))
+        {
+            if (entry.Name is "." or "..")
+                continue;
+            if (entry.IsDirectory)
+                DeleteRemoteDirectory(client, entry.FullName);
+            else
+                client.DeleteFile(entry.FullName);
+        }
+        client.DeleteDirectory(path);
     }
 
     private SftpClient CreateSftpClient(SftpConfig config)
@@ -321,39 +313,23 @@ public class SftpService : ISftpService
 
     private void EnsureRemoteDirectory(SftpClient client, string remotePath)
     {
-        try
+        // Exists() returns false only for "not found"; permission and connection errors propagate.
+        var current = remotePath.StartsWith('/') ? "" : ".";
+        foreach (var part in remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
-            client.ChangeDirectory(remotePath);
-        }
-        catch
-        {
-            // Directory doesn't exist, create it
-            var parts = remotePath.Split('/');
-            var currentPath = "";
-
-            foreach (var part in parts)
+            current += "/" + part;
+            if (!client.Exists(current))
             {
-                if (string.IsNullOrWhiteSpace(part))
-                    continue;
-
-                currentPath += "/" + part;
-
-                try
-                {
-                    client.ChangeDirectory(currentPath);
-                }
-                catch
-                {
-                    client.CreateDirectory(currentPath);
-                    _logger.Debug("Created remote directory {Path}", currentPath);
-                }
+                client.CreateDirectory(current);
+                _logger.Debug("Created remote directory {Path}", current);
             }
         }
     }
 
     private string ExpandPath(string path)
     {
-        var expanded = path.Replace("~", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        return Path.GetFullPath(expanded);
+        if (path == "~" || path.StartsWith("~/") || path.StartsWith("~\\"))
+            path = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + path[1..];
+        return Path.GetFullPath(path);
     }
 }

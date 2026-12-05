@@ -1,5 +1,6 @@
 namespace PgDocker.Services;
 
+using PgDocker.Core;
 using PgDocker.Core.Interfaces;
 using PgDocker.Core.Models;
 using Serilog;
@@ -185,26 +186,57 @@ public class BackupService : IBackupService
             var duration = DateTime.UtcNow - startTime;
             _logger.Information("Backup completed successfully in {Duration}ms", duration.TotalMilliseconds);
 
-            if (upload)
-            {
-                _logger.Information("Uploading backup to SFTP server");
-                await _sftpService.UploadBackupAsync(backupDir, configPath);
-                _logger.Information("Backup uploaded successfully");
-            }
-
-            if (prune)
-            {
-                _logger.Information("Applying retention policy");
-                await _retentionService.PruneBackupsAsync(configPath, false);
-                _logger.Information("Retention policy applied");
-            }
+            await RunPostBackupStepsAsync(backupDir, configPath, upload, prune);
 
             return backupDir;
+        }
+        catch (PostBackupStepException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Backup failed");
             throw;
         }
+    }
+
+    // Upload/prune failures must not mark the (already saved) local backup as failed, and an upload failure must not skip prune.
+    private async Task RunPostBackupStepsAsync(string backupDir, string configPath, bool upload, bool prune)
+    {
+        PostBackupStepException? failure = null;
+
+        if (upload)
+        {
+            try
+            {
+                _logger.Information("Uploading backup to SFTP server");
+                await _sftpService.UploadBackupAsync(backupDir, configPath);
+                _logger.Information("Backup uploaded successfully");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "SFTP upload failed; local backup kept at {BackupDir}", backupDir);
+                failure = new PostBackupStepException(backupDir, ExitCode.SftpFailed, $"SFTP upload failed: {ex.Message}", ex);
+            }
+        }
+
+        if (prune)
+        {
+            try
+            {
+                _logger.Information("Applying retention policy");
+                await _retentionService.PruneBackupsAsync(configPath, false);
+                _logger.Information("Retention policy applied");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Retention policy failed");
+                failure ??= new PostBackupStepException(backupDir, ExitCode.RetentionFailed, $"Retention policy failed: {ex.Message}", ex);
+            }
+        }
+
+        if (failure != null)
+            throw failure;
     }
 }
