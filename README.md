@@ -40,12 +40,12 @@ No admin rights needed. From the repo root:
 
 **Windows**
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
 **Linux**
 ```bash
-sh install.sh
+sh scripts/install.sh
 ```
 
 This builds a single self-contained binary, installs it to `%LOCALAPPDATA%\Programs\pgdocker` (Windows) or `~/.local/share/pgdocker` (Linux), adds it to your user PATH and creates `pgdocker.yml` next to it from `pgdocker.template.yml`. Edit that file, open a new terminal and run:
@@ -340,7 +340,7 @@ pgDockerTools/
 ├── tests/
 │   └── PgDocker.UnitTests/      # Unit and integration tests
 ├── Directory.Build.props        # Version of every project
-├── install.ps1 / install.sh     # One-command install
+├── scripts/                     # install.ps1 / install.sh: one-command install
 ├── pgdocker.template.yml        # Configuration template (copy to pgdocker.yml)
 └── SFTP_SETUP.md                # SFTP server setup
 ```

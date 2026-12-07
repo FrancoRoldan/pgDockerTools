@@ -1,12 +1,12 @@
 #!/usr/bin/env sh
 # Builds pgdocker and installs it for the current user (no sudo needed).
-# Usage, from the repo root:  sh install.sh
+# Usage, from the repo root:  sh scripts/install.sh
 # Run it again to update: the binary is replaced, your pgdocker.yml is kept.
 set -eu
 
 install_dir="$HOME/.local/share/pgdocker"
 bin_dir="$HOME/.local/bin"
-repo="$(cd "$(dirname "$0")" && pwd)"
+repo="$(cd "$(dirname "$0")/.." && pwd)"
 
 command -v dotnet >/dev/null 2>&1 || {
     echo ".NET 10 SDK not found. Install it from https://dotnet.microsoft.com/download" >&2

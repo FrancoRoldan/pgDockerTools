@@ -1,10 +1,10 @@
 # Builds pgdocker and installs it for the current user (no admin needed).
-# Usage, from the repo root:  powershell -ExecutionPolicy Bypass -File install.ps1
+# Usage, from the repo root:  powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 # Run it again to update: the binary is replaced, your pgdocker.yml is kept.
 $ErrorActionPreference = "Stop"
 
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\pgdocker"
-$repo = $PSScriptRoot
+$repo = Split-Path $PSScriptRoot -Parent
 
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     throw ".NET 10 SDK not found. Install it from https://dotnet.microsoft.com/download"
