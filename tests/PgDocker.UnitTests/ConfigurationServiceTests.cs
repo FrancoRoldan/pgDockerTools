@@ -78,6 +78,66 @@ sftp:
         Assert.Contains("moneyflow-db, stockflow-db", ex.Message);
     }
 
+    private const string HostsYaml = @"postgres:
+  - container: moneyflow-db
+  - container: moneyflow-db
+    host: prod
+  - container: stockflow-db
+    host: prod
+backup:
+  path: /backups
+sftp:
+  remotePath: /remote
+hosts:
+  prod: ssh://deploy@prod
+";
+
+    [Fact]
+    public async Task RemoteContainer_IsNamedHostColonContainer_AndGetsANestedFolder()
+    {
+        var service = new ConfigurationService { Target = "prod:moneyflow-db" };
+
+        var config = await service.LoadConfigurationAsync(Write(HostsYaml));
+
+        Assert.Equal("prod", config.Postgres.Host);
+        Assert.Equal("ssh://deploy@prod", config.DockerHostOf(config.Postgres));
+        Assert.Equal(Path.Combine("/backups", "prod/moneyflow-db"), config.Backup.Path);
+        Assert.Equal("/remote/prod/moneyflow-db", config.Sftp.RemotePath);
+    }
+
+    [Fact]
+    public async Task BareName_SelectsTheOnlyContainerWithIt_AndAnExactNameWins()
+    {
+        var path = Write(HostsYaml);
+
+        var stock = await new ConfigurationService { Target = "stockflow-db" }.LoadConfigurationAsync(path);
+        Assert.Equal("prod:stockflow-db", stock.Postgres.Key);
+
+        // Exact key wins: the local one.
+        var local = await new ConfigurationService { Target = "moneyflow-db" }.LoadConfigurationAsync(path);
+        Assert.Equal("", local.Postgres.Host);
+        Assert.Null(local.DockerHostOf(local.Postgres));
+    }
+
+    [Fact]
+    public async Task BareName_OnSeveralHosts_AsksForTheHost()
+    {
+        var path = Write("postgres:\n  - container: db\n    host: a\n  - container: db\n    host: b\nbackup:\n  path: /b\nhosts:\n  a: ssh://x@a\n  b: ssh://x@b\n");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => new ConfigurationService { Target = "db" }.LoadConfigurationAsync(path));
+        Assert.Contains("a:db, b:db", ex.Message);
+    }
+
+    [Fact]
+    public async Task UnknownHost_IsRejected()
+    {
+        var path = Write("postgres:\n  - container: a\n    host: nowhere\nbackup:\n  path: /b\nhosts:\n  prod: ssh://x@prod\n");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => new ConfigurationService().LoadTargetsAsync(path));
+        Assert.Contains("nowhere", ex.Message);
+    }
+
     [Fact]
     public async Task Load_RejectsDuplicateContainers()
     {

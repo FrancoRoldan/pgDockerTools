@@ -57,6 +57,7 @@ retention:
         services.AddScoped<IRestoreService, RestoreService>();
         services.AddScoped<ISftpService, SftpService>();
         services.AddScoped<IRetentionService, RetentionService>();
+        services.AddScoped<DrillService>();
 
         _serviceProvider = services.BuildServiceProvider();
     }
@@ -131,5 +132,165 @@ retention:
         var isValid = await verifyService.VerifyBackupAsync(_configPath, backupName);
 
         Assert.False(isValid);
+    }
+
+    [Fact]
+    public async Task Restore_AsNewName_IntoSeveralDestinations_KeepsGoingWhenOneFails()
+    {
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        var container = _fixture.ContainerName!;
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql", new[] { "-U", "postgres", "-c", "CREATE DATABASE app" });
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "app", "-c", "CREATE TABLE t (v int); INSERT INTO t VALUES (42);" });
+
+        var backupPath = await _serviceProvider.GetRequiredService<IBackupService>()
+            .ExecuteBackupAsync(_configPath, upload: false, prune: false);
+        var backupName = Path.GetFileName(backupPath);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _serviceProvider.GetRequiredService<IRestoreService>().ExecuteRestoreAsync(
+                _configPath, backupName, databaseName: "app",
+                destinations: new[] { "pgdocker-missing-container", container }, restoreAs: "app_copy"));
+
+        // The missing destination is reported, and the healthy one after it was still restored.
+        Assert.Contains("pgdocker-missing-container", ex.Message);
+        var value = await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "app_copy", "-tAc", "SELECT v FROM t" });
+        Assert.Equal("42", value);
+    }
+
+    [Fact]
+    public async Task Restore_ToNamedHost_GoesThroughThatDockerEngine()
+    {
+        // The local engine registered under a name exercises the same DOCKER_HOST path as ssh://user@host.
+        var endpoint = (await RunAsync("docker", "context inspect --format {{.Endpoints.docker.Host}}")).Trim();
+        await File.AppendAllTextAsync(_configPath, $"hosts:\n  same-pc: \"{endpoint}\"\n");
+
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        var container = _fixture.ContainerName!;
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql", new[] { "-U", "postgres", "-c", "CREATE DATABASE hostapp" });
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "hostapp", "-c", "CREATE TABLE t (v int); INSERT INTO t VALUES (7);" });
+
+        var backupName = Path.GetFileName(await _serviceProvider.GetRequiredService<IBackupService>()
+            .ExecuteBackupAsync(_configPath, upload: false, prune: false));
+        var restore = _serviceProvider.GetRequiredService<IRestoreService>();
+
+        await restore.ExecuteRestoreAsync(_configPath, backupName, databaseName: "hostapp",
+            destinations: new[] { $"same-pc:{container}" }, restoreAs: "hostapp_copy");
+
+        var value = await docker.ForHost(endpoint).ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "hostapp_copy", "-tAc", "SELECT v FROM t" });
+        Assert.Equal("7", value);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => restore.ExecuteRestoreAsync(
+            _configPath, backupName, databaseName: "hostapp", destinations: new[] { $"nowhere:{container}" }, restoreAs: "x"));
+        Assert.Contains("nowhere", ex.Message);
+    }
+
+    [Fact(Timeout = 120000)]
+    public async Task Docker_LargeInputWhileChildFloodsStderr_DoesNotDeadlock()
+    {
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        using var input = new MemoryStream(new byte[5_000_000]);
+
+        // The child writes 2 MB to stderr while we still feed it 5 MB: both pipes must drain at once.
+        await docker.ExecuteCommandWithInputAsync(_fixture.ContainerName!, "sh",
+            new[] { "-c", "head -c 2000000 /dev/zero >&2; cat > /dev/null" }, input);
+    }
+
+    [Fact]
+    public async Task Docker_LargeOutput_IsStreamedToFile()
+    {
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        var path = Path.Combine(_tempBackupPath, "big.bin");
+
+        await docker.ExecuteCommandToFileAsync(_fixture.ContainerName!, "head", new[] { "-c", "50000000", "/dev/zero" }, path);
+
+        Assert.Equal(50_000_000, new FileInfo(path).Length);
+    }
+
+    [Fact]
+    public async Task Restore_WithClean_TakesASafetyBackupBeforeDropping()
+    {
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        var container = _fixture.ContainerName!;
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql", new[] { "-U", "postgres", "-c", "CREATE DATABASE safe" });
+        var backupName = Path.GetFileName(await _serviceProvider.GetRequiredService<IBackupService>()
+            .ExecuteBackupAsync(_configPath, upload: false, prune: false));
+
+        // Data written after the backup would be lost by the restore; the safety dump keeps it.
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "safe", "-c", "CREATE TABLE late (v int); INSERT INTO late VALUES (1);" });
+
+        await _serviceProvider.GetRequiredService<IRestoreService>().ExecuteRestoreAsync(
+            _configPath, backupName, databaseName: "safe", clean: true, yes: true);
+
+        var safety = Directory.GetFiles(Path.Combine(_tempBackupPath, "_safety", container), "safe_*.dump");
+        var dump = Assert.Single(safety);
+        Assert.True(new FileInfo(dump).Length > 0);
+        var tables = await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "safe", "-tAc", "SELECT count(*) FROM pg_tables WHERE tablename = 'late'" });
+        Assert.Equal("0", tables); // the restore really replaced the database
+    }
+
+    [Fact]
+    public async Task Drill_RestoresIntoATemporaryContainer_AndRemovesIt()
+    {
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        var container = _fixture.ContainerName!;
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql", new[] { "-U", "postgres", "-c", "CREATE DATABASE drilled" });
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "drilled", "-c", "CREATE TABLE a (v int); CREATE TABLE b (v int);" });
+        await _serviceProvider.GetRequiredService<IBackupService>().ExecuteBackupAsync(_configPath, upload: false, prune: false);
+
+        var tables = await _serviceProvider.GetRequiredService<DrillService>().RunAsync(_configPath, "latest");
+
+        Assert.Equal(2, tables["drilled"]);
+        var leftovers = await docker.RunDockerAsync("ps", "-a", "--filter", "name=pgdocker-drill-", "--format", "{{.Names}}");
+        Assert.Equal("", leftovers);
+    }
+
+    [Fact]
+    public async Task Backup_OfAContainerOnANamedHost_GoesThroughThatEngine_AndRestoresBackIntoIt()
+    {
+        var endpoint = (await RunAsync("docker", "context inspect --format {{.Endpoints.docker.Host}}")).Trim();
+        var container = _fixture.ContainerName!;
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql", new[] { "-U", "postgres", "-c", "CREATE DATABASE far" });
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "far", "-c", "CREATE TABLE t (v int); INSERT INTO t VALUES (9);" });
+
+        // Same container, but declared as living on host "same-pc": every command goes through DOCKER_HOST.
+        var config = Path.Combine(_tempBackupPath, "remote.yml");
+        await File.WriteAllTextAsync(config,
+            $"postgres:\n  - container: {container}\n    host: same-pc\n" +
+            $"backup:\n  path: {_tempBackupPath}\n  compression: true\n" +
+            $"hosts:\n  same-pc: \"{endpoint}\"\n");
+
+        var backupPath = await _serviceProvider.GetRequiredService<IBackupService>()
+            .ExecuteBackupAsync(config, upload: false, prune: false, databaseName: "far");
+        Assert.Equal(Path.GetFullPath(Path.Combine(_tempBackupPath, "same-pc", container)),
+            Path.GetFullPath(Path.GetDirectoryName(backupPath)!));
+        var manifest = await _serviceProvider.GetRequiredService<IManifestService>().ReadManifestAsync(backupPath);
+        Assert.Equal($"same-pc:{container}", manifest.Container);
+
+        // No --to: back into the container it came from, on its host; the safety dump lands in <root>/_safety.
+        await docker.ExecuteCommandAndGetOutputAsync(container, "psql", new[] { "-U", "postgres", "-d", "far", "-c", "DELETE FROM t" });
+        await _serviceProvider.GetRequiredService<IRestoreService>().ExecuteRestoreAsync(
+            config, Path.GetFileName(backupPath), databaseName: "far", clean: true, yes: true);
+
+        Assert.Equal("9", await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
+            new[] { "-U", "postgres", "-d", "far", "-tAc", "SELECT v FROM t" }));
+        Assert.Single(Directory.GetFiles(Path.Combine(_tempBackupPath, "_safety", $"same-pc_{container}"), "far_*.dump"));
+    }
+
+    private static async Task<string> RunAsync(string file, string arguments)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(file, arguments) { RedirectStandardOutput = true, UseShellExecute = false };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        var output = await proc.StandardOutput.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        return output;
     }
 }

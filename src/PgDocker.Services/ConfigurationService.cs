@@ -19,15 +19,17 @@ public class ConfigurationService : IConfigurationService
 
         // Each container gets its own folder, locally and on the SFTP server, so backups never mix.
         config.Postgres = target;
-        config.Backup.Path = Path.Combine(config.Backup.Path, target.Container);
+        config.Backup.Path = Path.Combine(config.Backup.Path, target.Folder);
         if (!string.IsNullOrWhiteSpace(config.Sftp.RemotePath))
-            config.Sftp.RemotePath = config.Sftp.RemotePath.TrimEnd('/') + "/" + target.Container;
+            config.Sftp.RemotePath = config.Sftp.RemotePath.TrimEnd('/') + "/" + target.Folder;
 
         return config;
     }
 
     public async Task<IReadOnlyList<PostgresConfig>> LoadTargetsAsync(string configPath) =>
         (await LoadRawAsync(configPath)).Targets;
+
+    public Task<PgDockerConfig> LoadSharedConfigurationAsync(string configPath) => LoadRawAsync(configPath);
 
     private async Task<PgDockerConfig> LoadRawAsync(string configPath)
     {
@@ -60,17 +62,28 @@ public class ConfigurationService : IConfigurationService
 
     private static PostgresConfig SelectTarget(List<PostgresConfig> targets, string? name)
     {
+        var configured = string.Join(", ", targets.Select(t => t.Key));
         if (name == null)
         {
             if (targets.Count == 1)
                 return targets[0];
             throw new InvalidOperationException(
-                $"Several containers configured ({string.Join(", ", targets.Select(t => t.Container))}); choose one with -t <container>");
+                $"Several containers configured ({configured}); choose one with -t <container> or -t <host>:<container>");
         }
 
-        return targets.FirstOrDefault(t => t.Container == name)
-            ?? throw new InvalidOperationException(
-                $"Container '{name}' is not in the configuration. Configured: {string.Join(", ", targets.Select(t => t.Container))}");
+        var exact = targets.FirstOrDefault(t => t.Key == name);
+        if (exact != null)
+            return exact;
+
+        // A bare container name is enough when only one host has it.
+        var byName = targets.Where(t => t.Container == name).ToList();
+        return byName.Count switch
+        {
+            1 => byName[0],
+            0 => throw new InvalidOperationException($"Container '{name}' is not in the configuration. Configured: {configured}"),
+            _ => throw new InvalidOperationException(
+                $"'{name}' exists on several hosts ({string.Join(", ", byName.Select(t => t.Key))}); use -t <host>:<container>")
+        };
     }
 
     private string ResolveConfigurationPath(string configPath)
@@ -99,9 +112,15 @@ public class ConfigurationService : IConfigurationService
         if (config.Targets.Any(t => string.IsNullOrWhiteSpace(t.Container)))
             throw new InvalidOperationException("Postgres container name is required");
 
-        var duplicate = config.Targets.GroupBy(t => t.Container).FirstOrDefault(g => g.Count() > 1);
+        var duplicate = config.Targets.GroupBy(t => t.Key).FirstOrDefault(g => g.Count() > 1);
         if (duplicate != null)
             throw new InvalidOperationException($"Container '{duplicate.Key}' is listed more than once");
+
+        var unknownHost = config.Targets.FirstOrDefault(t => !string.IsNullOrEmpty(t.Host) && !config.Hosts.ContainsKey(t.Host));
+        if (unknownHost != null)
+            throw new InvalidOperationException(config.Hosts.Count == 0
+                ? $"Container '{unknownHost.Key}' uses host '{unknownHost.Host}', but there is no 'hosts:' section"
+                : $"Container '{unknownHost.Key}' uses host '{unknownHost.Host}', which is not under 'hosts:' ({string.Join(", ", config.Hosts.Keys)})");
 
         if (string.IsNullOrWhiteSpace(config.Backup.Path))
             throw new InvalidOperationException("Backup path is required");
@@ -119,6 +138,12 @@ public class ConfigurationService : IConfigurationService
 
         var sftp_password = Environment.GetEnvironmentVariable("PGDOCKER_SFTP_PASSWORD");
         if (!string.IsNullOrEmpty(sftp_password)) config.Sftp.Password = sftp_password;
+
+        var webhook = Environment.GetEnvironmentVariable("PGDOCKER_ALERT_WEBHOOK");
+        if (!string.IsNullOrEmpty(webhook)) config.Alerts.Webhook = webhook;
+
+        var telegramToken = Environment.GetEnvironmentVariable("PGDOCKER_TELEGRAM_TOKEN");
+        if (!string.IsNullOrEmpty(telegramToken)) config.Alerts.Telegram.BotToken = telegramToken;
     }
 
     /// <summary>Lets "postgres:" be a single mapping (old format) or a list of them.</summary>

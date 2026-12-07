@@ -29,137 +29,184 @@ public class RestoreService : IRestoreService
         _logger = logger;
     }
 
-    public async Task ExecuteRestoreAsync(string configPath, string backupName, string? databaseName = null, bool clean = false, bool yes = false)
+    public async Task ExecuteRestoreAsync(string configPath, string backupName, string? databaseName = null, bool clean = false, bool yes = false,
+        IReadOnlyList<string>? destinations = null, string? restoreAs = null, bool safetyBackup = true)
     {
         var startTime = DateTime.UtcNow;
 
-        try
+        _logger.Information("Starting restore for backup: {BackupName}", backupName);
+
+        var config = await _configService.LoadConfigurationAsync(configPath);
+        var sourceKey = config.Postgres.Key;
+
+        if (restoreAs != null && !SafeName.IsMatch(restoreAs))
+            throw new InvalidOperationException($"Invalid database name '{restoreAs}': use letters, digits, '_' or '-'");
+
+        // Verify once, restore many times.
+        _logger.Information("Verifying backup integrity");
+        if (!await _verifyService.VerifyBackupAsync(configPath, backupName))
+            throw new InvalidOperationException("Backup verification failed");
+
+        var backupDir = await _backupLocator.ResolveBackupDirectoryAsync(config.Backup.Path, backupName);
+        var manifest = await _manifestService.ReadManifestAsync(backupDir);
+
+        if (!string.IsNullOrEmpty(databaseName) && manifest.Databases.All(d => d.Name != databaseName))
+            throw new InvalidOperationException(
+                $"Database '{databaseName}' is not in backup {backupName}. It has: {string.Join(", ", manifest.Databases.Select(d => d.Name))}");
+
+        var databasesToRestore = string.IsNullOrEmpty(databaseName)
+            ? manifest.Databases.Select(d => d.Name).ToList()
+            : new List<string> { databaseName };
+
+        if (restoreAs != null && databasesToRestore.Count != 1)
+            throw new InvalidOperationException(
+                $"--as needs a single database, but the backup has {databasesToRestore.Count}; choose one with -d");
+
+        // No --to: back into the container the backup came from, local or on its host.
+        var targets = destinations is { Count: > 0 } ? destinations.Distinct().ToList() : new List<string> { sourceKey };
+
+        // One failing destination must not stop the others.
+        var failures = new List<string>();
+        foreach (var destination in targets)
         {
-            _logger.Information("Starting restore for backup: {BackupName}", backupName);
-
-            var config = await _configService.LoadConfigurationAsync(configPath);
-            var containerName = config.Postgres.Container;
-            var username = string.IsNullOrWhiteSpace(config.Postgres.Username)
-                ? await _dockerService.GetPostgresUserAsync(containerName)
-                : config.Postgres.Username;
-            var backupPath = config.Backup.Path;
-
-            // Verify backup integrity
-            _logger.Information("Verifying backup integrity");
-            var isValid = await _verifyService.VerifyBackupAsync(configPath, backupName);
-            if (!isValid)
+            try
             {
-                _logger.Error("Backup verification failed");
-                throw new InvalidOperationException("Backup verification failed");
+                var (docker, containerName) = ResolveDestination(destination, config.Hosts);
+                var sameContainer = destination == sourceKey;
+                var configuredUser = sameContainer ? config.Postgres.Username : "";
+                // Safety dumps sit beside the container folders: <backup root>/_safety/<destination>/
+                var safetyDir = safetyBackup
+                    ? Path.Combine(BackupRoot(config), "_safety", destination.Replace(':', '_'))
+                    : null;
+                await RestoreIntoAsync(docker, containerName, configuredUser, sameContainer, backupDir, manifest,
+                    databasesToRestore, restoreAs, restoreGlobals: sameContainer && string.IsNullOrEmpty(databaseName), clean, safetyDir);
+                Console.WriteLine($"✓ {destination}: restored {string.Join(", ", databasesToRestore.Select(db => restoreAs ?? db))}");
             }
-
-            // Resolve backup directory
-            var backupDir = await _backupLocator.ResolveBackupDirectoryAsync(backupPath, backupName);
-
-            // Read manifest
-            var manifest = await _manifestService.ReadManifestAsync(backupDir);
-
-            // Restore globals.sql if restoring all databases
-            if (string.IsNullOrEmpty(databaseName))
+            catch (Exception ex)
             {
-                _logger.Information("Restoring global objects");
-                var globalsPath = Path.Combine(backupDir, "globals.sql");
-                if (File.Exists(globalsPath))
-                {
-                    using (var fileStream = File.OpenRead(globalsPath))
-                    {
-                        await _dockerService.ExecuteCommandWithInputAsync(
-                            containerName,
-                            "psql",
-                            new[] { "-U", username, "-d", "postgres" },
-                            fileStream
-                        );
-                    }
-                }
+                _logger.Error(ex, "Restore into {Container} failed", destination);
+                Console.Error.WriteLine($"✗ {destination}: {ex.Message}");
+                failures.Add(destination);
             }
-
-            // Restore databases
-            var databasesToRestore = string.IsNullOrEmpty(databaseName)
-                ? manifest.Databases.Select(d => d.Name).ToList()
-                : new List<string> { databaseName };
-
-            foreach (var db in databasesToRestore)
-            {
-                _logger.Information("Restoring database {Database}", db);
-
-                // Check if database exists
-                var dbExists = await DatabaseExistsAsync(containerName, username, db);
-
-                if (dbExists && !clean)
-                {
-                    _logger.Error("Database {Database} already exists and --clean flag was not used", db);
-                    throw new InvalidOperationException($"Database '{db}' already exists. Use --clean to drop and recreate it.");
-                }
-
-                // For dropping, use template1 if dropping postgres, otherwise postgres
-                var adminDb = db.Equals("postgres", StringComparison.OrdinalIgnoreCase) ? "template1" : "postgres";
-
-                if (dbExists && clean)
-                {
-                    _logger.Information("Terminating all connections to database {Database}", db);
-                    await TerminateAllConnectionsAsync(containerName, username, adminDb, db);
-
-                    _logger.Information("Dropping existing database {Database}", db);
-                    await _dockerService.ExecuteCommandAndGetOutputAsync(
-                        containerName,
-                        "psql",
-                        new[] { "-U", username, "-d", adminDb, "-c", $"DROP DATABASE IF EXISTS \"{db}\"" }
-                    );
-                }
-
-                // Create database if it doesn't exist (or was just dropped)
-                if (!dbExists || clean)
-                {
-                    _logger.Information("Creating database {Database}", db);
-                    await _dockerService.ExecuteCommandAndGetOutputAsync(
-                        containerName,
-                        "psql",
-                        new[] { "-U", username, "-d", adminDb, "-c", $"CREATE DATABASE \"{db}\"" }
-                    );
-                }
-
-                // Restore database from dump
-                var dumpFile = manifest.Databases.FirstOrDefault(d => d.Name == db)?.File;
-                if (dumpFile != null)
-                {
-                    var dumpPath = Path.Combine(backupDir, dumpFile);
-                    if (File.Exists(dumpPath))
-                    {
-                        _logger.Information("Restoring dump for database {Database}", db);
-                        using (var fileStream = File.OpenRead(dumpPath))
-                        {
-                            await _dockerService.ExecuteCommandWithInputAsync(
-                                containerName,
-                                "pg_restore",
-                                new[] { "-U", username, "-d", db, "-Fc" },
-                                fileStream
-                            );
-                        }
-                    }
-                }
-            }
-
-            var duration = DateTime.UtcNow - startTime;
-            _logger.Information("Restore completed successfully in {Duration}ms", duration.TotalMilliseconds);
-            Console.WriteLine($"✓ Restore completed successfully");
         }
-        catch (Exception ex)
+
+        var duration = DateTime.UtcNow - startTime;
+        if (failures.Count > 0)
+            throw new InvalidOperationException(
+                $"Restore failed in {failures.Count} of {targets.Count} destination(s): {string.Join(", ", failures)}");
+
+        _logger.Information("Restore completed successfully in {Duration}ms", duration.TotalMilliseconds);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex SafeName = new("^[A-Za-z0-9_-]+$");
+
+    // backup.path before it was scoped to "<container>" or "<host>/<container>".
+    private static string BackupRoot(PgDockerConfig config)
+    {
+        var root = Path.GetFullPath(config.Backup.Path);
+        foreach (var _ in config.Postgres.Folder.Split('/'))
+            root = Path.GetDirectoryName(root)!;
+        return root;
+    }
+
+    // "container" = local Docker; "host:container" = the Docker engine named "host" under hosts: in the config.
+    private (IDockerService Docker, string Container) ResolveDestination(string destination, Dictionary<string, string> hosts)
+    {
+        var colon = destination.IndexOf(':');
+        if (colon < 0)
+            return (_dockerService, destination);
+
+        var hostName = destination[..colon];
+        var container = destination[(colon + 1)..];
+        if (container.Length == 0)
+            throw new InvalidOperationException($"Destination '{destination}' has no container after ':'");
+        if (!hosts.TryGetValue(hostName, out var dockerHost))
+            throw new InvalidOperationException(hosts.Count == 0
+                ? $"Host '{hostName}' is not configured: add it under 'hosts:' in the config"
+                : $"Host '{hostName}' is not configured. Configured: {string.Join(", ", hosts.Keys)}");
+
+        return (_dockerService.ForHost(dockerHost), container);
+    }
+
+    private async Task RestoreIntoAsync(IDockerService docker, string containerName, string configuredUser, bool sameContainer, string backupDir,
+        BackupManifest manifest, List<string> databases, string? restoreAs, bool restoreGlobals, bool clean, string? safetyDir)
+    {
+        if (!await docker.ContainerIsRunningAsync(containerName))
+            throw new InvalidOperationException($"Container {containerName} is not running");
+
+        var username = string.IsNullOrWhiteSpace(configuredUser)
+            ? await docker.GetPostgresUserAsync(containerName)
+            : configuredUser;
+
+        // Roles (globals.sql) only go back to the container they came from: copying them elsewhere
+        // would leak the source's users and passwords into other environments.
+        if (restoreGlobals)
         {
-            _logger.Error(ex, "Restore failed");
-            throw;
+            var globalsPath = Path.Combine(backupDir, "globals.sql");
+            if (File.Exists(globalsPath))
+            {
+                _logger.Information("Restoring global objects into {Container}", containerName);
+                using var fileStream = File.OpenRead(globalsPath);
+                await docker.ExecuteCommandWithInputAsync(containerName, "psql", new[] { "-U", username, "-d", "postgres" }, fileStream);
+            }
+        }
+
+        foreach (var sourceDb in databases)
+        {
+            var db = restoreAs ?? sourceDb;
+            _logger.Information("Restoring database {Source} into {Container} as {Database}", sourceDb, containerName, db);
+
+            var dbExists = await DatabaseExistsAsync(docker, containerName, username, db);
+            if (dbExists && !clean)
+                throw new InvalidOperationException($"Database '{db}' already exists. Use --clean to drop and recreate it.");
+
+            // For dropping, use template1 if dropping postgres, otherwise postgres
+            var adminDb = db.Equals("postgres", StringComparison.OrdinalIgnoreCase) ? "template1" : "postgres";
+
+            if (dbExists)
+            {
+                // A typo in --to must not cost data: dump what is about to be dropped. If this fails, nothing is dropped.
+                if (safetyDir != null)
+                {
+                    Directory.CreateDirectory(safetyDir);
+                    var safetyPath = Path.Combine(safetyDir, $"{db}_{DateTime.UtcNow:yyyyMMdd_HHmmss}.dump");
+                    await docker.ExecuteCommandToFileAsync(containerName, "pg_dump", new[] { "-U", username, "-Fc", db }, safetyPath);
+                    _logger.Information("Safety backup of {Database} in {Container}: {Path}", db, containerName, safetyPath);
+                    Console.WriteLine($"  safety backup of {db} before dropping it: {safetyPath}");
+                }
+
+                _logger.Information("Terminating all connections to database {Database}", db);
+                await TerminateAllConnectionsAsync(docker, containerName, username, adminDb, db);
+
+                _logger.Information("Dropping existing database {Database}", db);
+                await docker.ExecuteCommandAndGetOutputAsync(containerName, "psql",
+                    new[] { "-U", username, "-d", adminDb, "-c", $"DROP DATABASE IF EXISTS \"{db}\"" });
+            }
+
+            _logger.Information("Creating database {Database}", db);
+            await docker.ExecuteCommandAndGetOutputAsync(containerName, "psql",
+                new[] { "-U", username, "-d", adminDb, "-c", $"CREATE DATABASE \"{db}\"" });
+
+            var dumpFile = manifest.Databases.FirstOrDefault(d => d.Name == sourceDb)?.File;
+            var dumpPath = dumpFile == null ? null : Path.Combine(backupDir, dumpFile);
+            if (dumpPath == null || !File.Exists(dumpPath))
+                throw new FileNotFoundException($"Dump for database '{sourceDb}' not found in backup");
+
+            // In another container the source's roles don't exist: objects are owned by the destination's user.
+            var restoreArgs = sameContainer
+                ? new[] { "-U", username, "-d", db, "-Fc" }
+                : new[] { "-U", username, "-d", db, "-Fc", "--no-owner", "--no-acl" };
+
+            using var dumpStream = File.OpenRead(dumpPath);
+            await docker.ExecuteCommandWithInputAsync(containerName, "pg_restore", restoreArgs, dumpStream);
         }
     }
 
-    private async Task<bool> DatabaseExistsAsync(string containerName, string username, string databaseName)
+    private async Task<bool> DatabaseExistsAsync(IDockerService docker, string containerName, string username, string databaseName)
     {
         try
         {
-            var output = await _dockerService.ExecuteCommandAndGetOutputAsync(
+            var output = await docker.ExecuteCommandAndGetOutputAsync(
                 containerName,
                 "psql",
                 new[] { "-U", username, "-d", "postgres", "-tAc", $"SELECT 1 FROM pg_database WHERE datname='{databaseName}'" }
@@ -172,12 +219,12 @@ public class RestoreService : IRestoreService
         }
     }
 
-    private async Task TerminateAllConnectionsAsync(string containerName, string username, string adminDb, string targetDatabase)
+    private async Task TerminateAllConnectionsAsync(IDockerService docker, string containerName, string username, string adminDb, string targetDatabase)
     {
         try
         {
             var sql = $"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{targetDatabase}' AND pid <> pg_backend_pid()";
-            await _dockerService.ExecuteCommandAndGetOutputAsync(
+            await docker.ExecuteCommandAndGetOutputAsync(
                 containerName,
                 "psql",
                 new[] { "-U", username, "-d", adminDb, "-c", sql }

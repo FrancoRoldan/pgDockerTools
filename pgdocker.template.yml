@@ -22,6 +22,12 @@ postgres:
   - container: turnosflow-db
     username: turnosflow
 
+  # A container on another machine: host: is a name under hosts: (end of this file).
+  # It is named <host>:<container> (pgdocker backup -t test-server:moneyflow-db) and its
+  # backups go to <backup.path>/<host>/<container>/.
+  #- container: moneyflow-db
+  #  host: test-server
+
   # A single container can also be written without the list:
   #   postgres:
   #     container: postgres
@@ -67,3 +73,30 @@ sftp:
   #
   # host, username and privateKey can also be overridden with
   # PGDOCKER_SFTP_HOST, PGDOCKER_SFTP_USER and PGDOCKER_SFTP_PRIVATE_KEY.
+
+  # Server identity: the server must be in ~/.ssh/known_hosts (connect once with ssh),
+  # or pin its key here. Check it on the server: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+  # hostKeyFingerprint: "SHA256:..."
+
+  # Encrypt archives before upload; only the .enc file reaches the server.
+  # Passphrase in the PGDOCKER_ENCRYPTION_KEY environment variable. Needs backup.compression: true.
+  encrypt: false
+
+# Other machines' Docker engines: for containers with host: under postgres:, and for
+# restoring into containers on other hosts:
+#   pgdocker restore -t moneyflow-db -d moneyflow --to test-server:moneyflow-db --clean
+# The value is any DOCKER_HOST. With ssh:// the key must log in without a password, the
+# server must be in known_hosts, and docker must run for that user. Test with:
+#   docker -H ssh://deploy@test-server ps
+hosts: {}
+#  test-server: ssh://deploy@test-server
+#  franco-pc: ssh://franco@franco-pc
+
+# Where failures of backup, prune and drill are reported (optional).
+alerts:
+  # POST {"text": ..., "content": ...}: Slack and Discord incoming webhooks accept it as is.
+  # Or set PGDOCKER_ALERT_WEBHOOK.
+  webhook: ""
+  telegram:
+    botToken: ""   # better: PGDOCKER_TELEGRAM_TOKEN
+    chatId: ""

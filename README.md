@@ -1,67 +1,42 @@
 # pgDocker Tools — PostgreSQL Docker Backup Management CLI
 
-A cross-platform CLI tool for managing PostgreSQL backups running in Docker containers.
+A cross-platform CLI (Windows and Linux) that backs up, restores and copies PostgreSQL databases running in Docker containers, and keeps copies on an SFTP server.
 
-## Current Status: v0.1 (Active Development)
+## Current Status: v0.2 (Active Development)
 
-### Implemented Features
+### Features
 
-- ✅ **Backup**
-  - Automatic detection of PostgreSQL container
-  - Version detection
-  - Global objects backup (`pg_dumpall --globals-only`)
-  - Individual database backups (`pg_dump -Fc`)
-  - SHA-256 integrity verification
-  - Manifest generation
-  - Automatic compression (.zip on Windows, .tar.gz on Linux)
-  - Optional SFTP upload after backup
-  - Optional retention policy application
-
-- ✅ **Restore**
-  - Restore from latest or specific backup
-  - Selective database restore
-  - Optional database cleanup before restore
-  - Confirmation prompts for destructive operations
-
-- ✅ **Verify**
-  - Integrity verification using SHA-256 checksums
-  - Backup format validation
-  - Manifest validation
-
-- ✅ **List**
-  - View all available backups
-  - Display backup metadata (creation date, size, compression status)
-
-- ✅ **Info**
-  - Detailed backup information
-  - Database list within backup
-  - Tool version and PostgreSQL version used
-
-- ✅ **Prune**
-  - Retention policy enforcement
-  - Dry-run mode for safe testing
-  - Automatic cleanup of old backups
-
-- ✅ **SFTP Upload/Download**
-  - SSH key-based authentication
-  - Password-based authentication
-  - Upload/download backups to/from remote SFTP servers
-  - Automatic metadata sync (manifest, checksums)
-
-### Upcoming Features
-
-- 🔄 **Scheduled backups** (via cron/Task Scheduler)
+- **Backup**
+  - Every PostgreSQL container of this machine and of other hosts (through Docker over SSH) from one config file, or one with `-t`
+  - PostgreSQL user read from each container's `POSTGRES_USER`
+  - Global objects (`pg_dumpall --globals-only`) and one `pg_dump -Fc` per database
+  - Manifest and SHA-256 checksums; compression (.zip on Windows, .tar.gz on Linux)
+  - Optional SFTP upload (`-u`) and retention (`-p`) after the backup
+- **Restore**
+  - Latest or a named backup, all databases or one (`-d`), local or straight from the SFTP server (`--remote`)
+  - Into the backup's own container, other containers (`--to`, repeatable) or containers on other hosts (`--to host:container`)
+  - Under another database name (`--as`)
+  - Drop and recreate an existing database (`--clean`), with confirmation and a safety dump of what is dropped
+- **Drill**: restores a backup into a temporary PostgreSQL container and checks it, to prove backups really restore
+- **Schedule**: one command registers a daily run in Task Scheduler (Windows) or cron (Linux)
+- **Alerts**: failures of backup, prune and drill go to a webhook (Slack, Discord, ...) and/or Telegram
+- **Verify**: SHA-256 check of every file in a backup
+- **List / Info**: backups per container, and the details of one
+- **Prune**: retention by age, locally and on the SFTP server, with `--dry-run`
+- **SFTP**: key or password authentication, server identity checked against `known_hosts` or a pinned fingerprint, optional encryption before upload, size check after upload, checksum check after download
+- **Large databases**: dumps stream straight to disk and restores stream from it, so memory use doesn't grow with database size
+- **Safe to automate**: a lock keeps two runs from overlapping; logs go to the console and to one file per day
 
 ## Quick Start
 
 ### Prerequisites
 
-- Docker
-- PostgreSQL container running
+- Docker, with the PostgreSQL containers running
+- [.NET 10 SDK](https://dotnet.microsoft.com/download), only to build
 
 ### Installation
 
-Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) to build. No admin rights needed. From the repo root:
+No admin rights needed. From the repo root:
 
 **Windows**
 ```powershell
@@ -82,277 +57,274 @@ pgdocker list
 
 To update, `git pull` and run the same command again: the binary is replaced and your `pgdocker.yml` is kept.
 
-Logs are written to `logs/pgdocker-YYYYMMDD.log` next to the binary (one file per day, last 30 kept). `-q` only quiets the console; the file always gets the full log.
+## Configuration
 
-### Build from Source
+The CLI looks for `pgdocker.yml` in this order:
+1. Current working directory
+2. Directory of the executable (where the installer puts it)
+3. A custom path with `-c`: `pgdocker backup -c /path/to/config.yml`
 
-Prerequisites for development:
-- .NET 10.0 SDK
-- Docker
-- PostgreSQL container running
-
-```bash
-dotnet build
-```
-
-Then run with:
-```bash
-dotnet run --project src/PgDocker.Cli -- [command] [options]
-```
-
-Or use the published binary:
-
-### Available Commands
-
-```
-backup             Create a backup of PostgreSQL databases
-restore            Restore PostgreSQL databases from a backup
-verify             Verify the integrity of a backup
-list               List available backups
-info               Show information about a backup
-upload             Upload a backup to SFTP server
-download           Download a backup from SFTP server
-prune              Remove old backups according to retention policy
-help               Show help message
-```
-
-### Common Usage Examples
-
-#### Create a Backup
-
-Using the installed binary:
-```bash
-pgdocker backup
-```
-
-Backup specific database only:
-```bash
-pgdocker backup -d TimeTracker
-pgdocker backup -d TimeTracker -u -p
-```
-
-With custom config and automatic upload/prune:
-```bash
-pgdocker backup -c /path/to/config.yml -u -p
-```
-
-Or from source code:
-```bash
-dotnet run --project src/PgDocker.Cli -- backup
-dotnet run --project src/PgDocker.Cli -- backup -d TimeTracker
-dotnet run --project src/PgDocker.Cli -- backup -c config.yml -u -p
-```
-
-Options:
-- `-c, --config` - Path to configuration file (default: pgdocker.yml)
-- `-d, --database` - Backup specific database only (backup all by default)
-- `-u, --upload` - Upload backup to SFTP after completion
-- `-p, --prune` - Apply retention policy after backup
-
-#### Restore from Backup
-
-```bash
-# Restore from latest backup
-dotnet run --project src/PgDocker.Cli -- restore
-
-# Restore specific database
-dotnet run --project src/PgDocker.Cli -- restore -d mydb
-
-# Clean (drop) database before restore
-dotnet run --project src/PgDocker.Cli -- restore -d mydb --clean
-
-# Restore from specific backup (skip confirmation)
-dotnet run --project src/PgDocker.Cli -- restore backup_20260814_231110 -y
-```
-
-Options:
-- `-c, --config` - Path to configuration file
-- `-d, --database` - Specific database to restore
-- `--clean` - Drop database before restore
-- `-y, --yes` - Skip confirmation prompts
-
-#### Verify Backup
-
-```bash
-# Verify latest backup
-dotnet run --project src/PgDocker.Cli -- verify
-
-# Verify specific backup
-dotnet run --project src/PgDocker.Cli -- verify backup_20260814_231110
-```
-
-#### List Backups
-
-```bash
-dotnet run --project src/PgDocker.Cli -- list
-```
-
-#### Show Backup Info
-
-```bash
-# Info for latest backup
-dotnet run --project src/PgDocker.Cli -- info
-
-# Info for specific backup
-dotnet run --project src/PgDocker.Cli -- info backup_20260814_231110
-```
-
-#### Upload Backup to SFTP
-
-```bash
-# Upload latest backup
-dotnet run --project src/PgDocker.Cli -- upload
-
-# Upload specific backup
-dotnet run --project src/PgDocker.Cli -- upload backup_20260814_231110
-
-# Upload with custom config file
-dotnet run --project src/PgDocker.Cli -- upload -c config.yml
-```
-
-Uploads backup archive, manifest, and checksums to remote SFTP server. Requires SFTP to be enabled in configuration.
-
-#### Download Backup from SFTP
-
-```bash
-# Download specific backup
-dotnet run --project src/PgDocker.Cli -- download backup_20260814_231110
-
-# Download with custom config file
-dotnet run --project src/PgDocker.Cli -- download backup_20260814_231110 -c config.yml
-```
-
-Downloads backup archive, manifest, and checksums from remote SFTP server. Requires SFTP to be enabled in configuration.
-
-#### Apply Retention Policy
-
-```bash
-# Dry-run: show what would be deleted
-dotnet run --project src/PgDocker.Cli -- prune --dry-run
-
-# Actually delete old backups
-dotnet run --project src/PgDocker.Cli -- prune
-```
-
-#### Logging Options
-
-All commands support verbosity control:
-
-```bash
-# Show detailed debug logs
-dotnet run --project src/PgDocker.Cli -- backup --verbose
-
-# Suppress non-critical logs (warnings/errors only)
-dotnet run --project src/PgDocker.Cli -- backup --quiet
-```
-
-### Configuration
-
-One file can list every PostgreSQL container of the host; ports don't matter because pgdocker runs `pg_dump` inside each container:
+`pgdocker.template.yml` documents every option; copy it to `pgdocker.yml` (git-ignored) and edit it.
 
 ```yaml
 postgres:
-  - container: moneyflow-db      # username read from the container's POSTGRES_USER
+  - container: moneyflow-db      # user read from the container's POSTGRES_USER
   - container: stockflow-db
   - container: turnosflow-db
     username: turnosflow         # only needed when it differs
-```
-
-`backup`, `prune` and `list` run on every container unless you pass `-t <container>`; `restore`, `verify`, `info`, `upload` and `download` need `-t` when more than one is configured. If one container fails the others still run, and the exit code reports the failure. Backups are kept per container: `<backup.path>/<container>/` locally and `<remotePath>/<container>/` on the SFTP server. The old single-container form (`postgres:` with `container:` directly under it) still works.
-
-SFTP settings can be overridden with environment variables: `PGDOCKER_SFTP_HOST`, `PGDOCKER_SFTP_USER`, `PGDOCKER_SFTP_PRIVATE_KEY`, `PGDOCKER_SFTP_PASSWORD`. Prefer `PGDOCKER_SFTP_PASSWORD` over writing the password in the file.
-
-On the SFTP server each backup is stored as `<remotePath>/<backup-name>/` (archive or dump files, plus `manifest.json` and `sha256.txt`). `download` checks the SHA-256 checksums after downloading. `prune` also deletes remote backups older than `retention.remoteDays` when SFTP is enabled.
-
-Copy `pgdocker.template.yml` to `pgdocker.yml` (the latter is git-ignored) and edit it. The CLI looks for it in this order:
-1. Current working directory (`pgdocker.yml`)
-2. Directory of the executable (useful when installed globally)
-3. Custom path with `-c` flag: `pgdocker backup -c /path/to/config.yml`
-
-Example configuration:
-
-```yaml
-postgres:
-  container: postgres          # Docker container name
-  username: postgres           # PostgreSQL username
+  - container: moneyflow-db      # same name, on another machine:
+    host: test-server            # a name under hosts:, below
 
 backup:
-  path: ./backups             # Where to store backups
-  compression: true           # Compress after backup
-  verify: true                # Verify integrity
+  path: ./backups                # relative to where you run pgdocker
+  compression: true
+  verify: true
   excludeDatabases:
     - template0
     - template1
 
 retention:
-  localDays: 30              # Keep local backups for 30 days
-  remoteDays: 90             # Keep remote backups for 90 days
+  localDays: 30
+  remoteDays: 90                 # used when sftp is enabled
 
 sftp:
-  enabled: false             # Enable SFTP (not yet implemented)
+  enabled: true
   host: backup.example.com
   port: 22
   username: backup
-  remotePath: /backups/postgres
-  authentication: key
-  privateKey: ~/.ssh/backup_ed25519
+  remotePath: /home/backup/postgres
+  authentication: key            # or: password
+  privateKey: ~/.ssh/id_ed25519
+  encrypt: false                 # true: upload only an encrypted archive (key in PGDOCKER_ENCRYPTION_KEY)
+  # hostKeyFingerprint: "SHA256:..."   # optional; otherwise the server must be in ~/.ssh/known_hosts
+
+alerts:                          # optional, where failures are reported
+  webhook: https://hooks.slack.com/services/...   # or PGDOCKER_ALERT_WEBHOOK
+  telegram:
+    botToken: ""                 # or PGDOCKER_TELEGRAM_TOKEN
+    chatId: "123456789"
+
+hosts:                           # other machines' Docker: for host: above and restore --to host:container
+  test-server: ssh://deploy@test-server
+```
+
+- **Containers**: use the exact name from `docker ps --format "{{.Names}}"`. Ports don't matter: pgdocker runs `pg_dump` inside each container with `docker exec`. With Compose and no `container_name`, the name is `<folder>-<service>-1`. The old single-container form (`container:` directly under `postgres:`) still works.
+- **Containers on other machines**: add `host:` with a name from `hosts:`. Every command then reaches that container through the other machine's Docker (see [Other hosts](#other-hosts)); the dump still lands on this machine. Such a container is named `<host>:<container>`, e.g. `-t test-server:moneyflow-db`; the bare name works when no other host has it.
+- **Which container a command uses**: `backup`, `prune` and `list` run on every container unless you pass `-t <container>`. `restore`, `verify`, `info`, `upload` and `download` need `-t` when more than one is configured. If one container fails, the others still run and the exit code reports the failure.
+- **Folders**: backups are kept per container, `<backup.path>/<container>/` locally and `<remotePath>/<container>/` on the SFTP server; for a container on another host, `<host>/<container>/`.
+- **Environment variables** for secrets, so they stay out of the file: `PGDOCKER_SFTP_PASSWORD`, `PGDOCKER_ENCRYPTION_KEY`, `PGDOCKER_ALERT_WEBHOOK`, `PGDOCKER_TELEGRAM_TOKEN`. `PGDOCKER_SFTP_HOST`, `PGDOCKER_SFTP_USER` and `PGDOCKER_SFTP_PRIVATE_KEY` override those settings too.
+
+See [SFTP_SETUP.md](SFTP_SETUP.md) for the SFTP server side.
+
+## Commands
+
+```
+backup     Create a backup of PostgreSQL databases
+restore    Restore databases from a backup
+verify     Verify the integrity of a backup
+list       List available backups (--remote: on the SFTP server)
+info       Show information about a backup
+upload     Upload a backup to the SFTP server
+download   Download a backup from the SFTP server, extract and verify it
+prune      Remove old backups according to the retention policy
+drill      Prove a backup restores, in a temporary container
+schedule   Run pgdocker automatically every day (set, show, remove)
+```
+
+`pgdocker --help`, `pgdocker <command> --help` and `pgdocker --version` describe every option.
+
+Options for every command:
+
+| Option | Meaning |
+| --- | --- |
+| `-c, --config <file>` | Configuration file (default `pgdocker.yml`) |
+| `-t, --target <container>` | Container to work on |
+| `-v, --verbose` | Debug logs on the console |
+| `-q, --quiet` | Only warnings and errors on the console |
+
+`backup`, `prune`, `restore` and `drill` take a lock, so a scheduled run and a manual one never overlap: the second one stops with a message.
+
+### Backup
+
+```bash
+pgdocker backup                          # every container
+pgdocker backup -t moneyflow-db          # one container
+pgdocker backup -t moneyflow-db -d moneyflow
+pgdocker backup -u -p                    # then upload and apply retention
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-d, --database <name>` | Only this database (needs `-t` when several containers are configured) |
+| `-u, --upload` | Upload to SFTP afterwards |
+| `-p, --prune` | Apply the retention policy afterwards |
+
+If the backup succeeds but the upload or the retention fails, the backup is kept and reported as created; the exit code is 8 (SFTP) or 9 (retention).
+
+### Restore
+
+`-t` picks the backup's container. Without `--to`, the backup goes back into that same container.
+
+```bash
+pgdocker restore -t moneyflow-db                             # latest backup, all databases
+pgdocker restore -t moneyflow-db 20261205_213947 -d moneyflow --clean
+
+# Copy into two test containers, replacing what is there
+pgdocker restore -t moneyflow-db -d moneyflow --to moneyflow-test-db --to moneyflow-qa-db --clean
+
+# Into a container on another host (see "Restore on other hosts")
+pgdocker restore -t moneyflow-db -d moneyflow --to test-server:moneyflow-db --clean
+
+# Next to the original, under another name
+pgdocker restore -t moneyflow-db -d moneyflow --as moneyflow_copy
+
+# Straight from the SFTP server (downloads, verifies, restores)
+pgdocker restore -t moneyflow-db --remote
+```
+
+| Option | Meaning |
+| --- | --- |
+| `[backup-name]` | Backup to restore (default: latest) |
+| `-d, --database <name>` | Only this database; it must be in the backup |
+| `--to <container>` or `--to <host>:<container>` | Where to restore; repeat for several |
+| `--as <name>` | Database name in the destination (one database; letters, digits, `_`, `-`) |
+| `--clean` | Drop and recreate the database if it already exists |
+| `--no-safety-backup` | Don't dump an existing database before `--clean` drops it |
+| `--remote` | Download the backup from the SFTP server first (`latest` = newest there) |
+| `-y, --yes` | Skip the confirmation |
+
+Before `--clean` drops a database it is dumped to `<backup.path>/_safety/<destination>/<database>_<time>.dump`, so a wrong `--to` can be undone; if that dump fails, nothing is dropped. These files are not deleted by `prune`.
+
+The backup is verified once and restored into each destination in turn; if one fails, the others still run, and each destination is reported with ✓ or ✗. In a container other than the backup's own, roles (`globals.sql`) are not restored and objects are owned by that container's user (`pg_restore --no-owner --no-acl`), so the source's users never reach other environments.
+
+<a id="other-hosts"></a>
+#### Other hosts
+
+Containers on other machines are reached through their Docker engine, named under `hosts:`. The value is any `DOCKER_HOST`, usually `ssh://user@server`. Nothing needs to be installed on the server besides Docker.
+
+- **Backup**: declare the container with `host:` under `postgres:`. `pg_dump` runs on that machine and its output streams to this one, so the backup, its upload and its retention work like a local container's. Without `--to`, `restore` puts it back into that same container.
+- **Restore**: a destination `--to <host>:<container>` restores into a container on that machine, whether or not it is under `postgres:`.
+
+Requirements for `ssh://`:
+- The SSH key must log in without a password (`ssh user@server` works without prompting) and the server must be in your `known_hosts`. Connect once with `ssh user@server` to accept it.
+- `docker` must be on the PATH of that user's SSH session, and the user must be allowed to run it (on Linux, the `docker` group).
+- Test it with: `docker -H ssh://user@server ps`
+
+Access to a Docker engine is equivalent to administrator access on that server: use a dedicated user and key.
+
+### Verify, list and info
+
+```bash
+pgdocker verify -t moneyflow-db                  # latest backup
+pgdocker verify -t moneyflow-db 20261205_213947
+pgdocker list                                    # every container
+pgdocker list --remote                           # what is on the SFTP server
+pgdocker info -t moneyflow-db 20261205_213947
+```
+
+### Drill
+
+```bash
+pgdocker drill                                   # latest backup of every container
+pgdocker drill -t moneyflow-db 20261205_213947
+```
+
+Starts a temporary `postgres:<major>-alpine` container (the major version recorded in the backup), restores the backup into it, counts the tables of every database and removes the container, also when something fails. A checksum only proves the file didn't change; a drill proves it restores. Failures are alerted like a failed backup.
+
+### Schedule
+
+```bash
+pgdocker schedule set --at 03:00                          # every day: backup -u -p
+pgdocker schedule set --at 03:00 --run "backup -u -p"     # the same, explicit
+pgdocker schedule show                                    # command, next and last run
+pgdocker schedule remove
+```
+
+- **Windows**: a Task Scheduler task named `pgdocker` that runs as you, only while you are signed in (Docker Desktop and your SSH key need your session). A run missed while the PC was off starts as soon as it can.
+- **Linux**: a line in your `crontab`, marked `# pgdocker`; your other jobs are kept. cron does not catch up on missed runs.
+- One schedule at a time: `set` replaces it. A `-c` you pass is stored with its full path.
+
+### Alerts
+
+When `backup`, `prune` or `drill` fails, the failure is sent to every channel under `alerts:`:
+- **webhook**: a POST with JSON `{"text": ..., "content": ...}`, which Slack and Discord incoming webhooks accept as is.
+- **Telegram**: create a bot with @BotFather, put its token in `PGDOCKER_TELEGRAM_TOKEN` and your chat id in `chatId`.
+
+An alert that cannot be sent is logged and never hides the original failure.
+
+### Upload and download
+
+```bash
+pgdocker upload -t moneyflow-db                  # latest backup
+pgdocker upload -t moneyflow-db 20261205_213947
+pgdocker download -t moneyflow-db 20261205_213947
+```
+
+`download` extracts the archive and checks the SHA-256 checksums.
+
+**Encryption** (`sftp.encrypt: true`): the archive is encrypted before upload with the passphrase in `PGDOCKER_ENCRYPTION_KEY` (AES-256 with HMAC-SHA256, key derived with PBKDF2), and only the `.enc` file goes to the server: manifest and checksums travel inside it. `download` decrypts it with the same variable; a wrong passphrase or a modified file is rejected. Keep the passphrase somewhere safe besides this machine: without it the remote copies cannot be restored. Needs `backup.compression: true`.
+
+**Server identity**: pgdocker only connects to an SFTP server whose host key is in `~/.ssh/known_hosts` (connect once with `ssh user@server`) or matches `sftp.hostKeyFingerprint`. An unknown server is refused and the error shows its fingerprint.
+
+### Prune
+
+```bash
+pgdocker prune --dry-run                         # show what would be deleted
+pgdocker prune                                   # delete, locally and on the SFTP server
 ```
 
 ## Backup Structure
 
-Each backup creates a timestamped directory with:
+```
+backups/
+└── moneyflow-db/
+    ├── 20261205_213947/
+    │   ├── globals.sql          # roles and permissions
+    │   ├── moneyflow.dump       # one pg_dump -Fc per database
+    │   ├── manifest.json        # metadata
+    │   └── sha256.txt           # checksums
+    └── 20261205_213947.zip      # when compression is on (.tar.gz on Linux)
+```
 
-```
-20260814_231110/
-├── globals.sql              # Global objects (roles, permissions)
-├── database1.dump           # Individual database dumps
-├── database2.dump
-├── manifest.json            # Backup metadata
-├── sha256.txt               # SHA-256 checksums
-└── (compressed as .zip/.tar.gz)
-```
+On the SFTP server: `<remotePath>/<container>/<backup-name>/` holds the archive (or the dump files when compression is off), `manifest.json` and `sha256.txt`.
 
 ### manifest.json
 
 ```json
 {
   "ToolVersion": "1.0.0",
-  "CreatedAt": "2026-08-14T23:11:11Z",
-  "Container": "postgres",
-  "PostgresVersion": "17.5",
+  "CreatedAt": "2026-12-05T21:39:47Z",
+  "Container": "moneyflow-db",
+  "PostgresVersion": "16.15",
   "Databases": [
-    {
-      "Name": "postgres",
-      "File": "postgres.dump"
-    }
+    { "Name": "moneyflow", "File": "moneyflow.dump" }
   ]
 }
+```
+
+## Logging
+
+Logs go to the console and to `logs/pgdocker-YYYYMMDD.log` next to the binary (one file per day, last 30 kept). `-q` only quiets the console; the file always gets the full log.
+
+```
+2026-12-05 18:39:47.123 -03:00 [INF] Starting backup
+2026-12-05 18:39:47.456 -03:00 [INF] Container moneyflow-db is running
+2026-12-05 18:39:48.789 -03:00 [INF] Backup completed successfully in 2470ms
 ```
 
 ## Exit Codes
 
 ```
-0  - Success
-1  - General error
-2  - Configuration error
-3  - Docker unavailable
-4  - PostgreSQL unavailable
-5  - Backup failed
-6  - Restore failed
-7  - Integrity verification failed
-8  - SFTP failed
-9  - Retention failed
-```
-
-## Logging
-
-All operations are logged to console with timestamps:
-
-```
-2026-08-14 20:11:08 [INF] Starting backup
-2026-08-14 20:11:09 [INF] Docker is available
-2026-08-14 20:11:10 [INF] Found 1 databases
-2026-08-14 20:11:11 [INF] Backup completed successfully in 3376ms
+0  Success
+1  General error
+2  Configuration error
+3  Docker unavailable
+4  PostgreSQL unavailable
+5  Backup failed
+6  Restore failed
+7  Integrity verification failed
+8  SFTP failed
+9  Retention failed
 ```
 
 ## Development
@@ -360,60 +332,42 @@ All operations are logged to console with timestamps:
 ### Project Structure
 
 ```
-pgdocker/
+pgDockerTools/
 ├── src/
 │   ├── PgDocker.Core/           # Models, interfaces, exit codes
 │   ├── PgDocker.Services/       # Service implementations
 │   └── PgDocker.Cli/            # CLI entry point
 ├── tests/
-│   └── PgDocker.UnitTests/      # Unit tests
-└── pgdocker.template.yml        # Configuration template (copy to pgdocker.yml)
+│   └── PgDocker.UnitTests/      # Unit and integration tests
+├── Directory.Build.props        # Version of every project
+├── install.ps1 / install.sh     # One-command install
+├── pgdocker.template.yml        # Configuration template (copy to pgdocker.yml)
+└── SFTP_SETUP.md                # SFTP server setup
+```
+
+### Build and run from source
+
+```bash
+dotnet build
+dotnet run --project src/PgDocker.Cli -- backup -c pgdocker.yml
 ```
 
 ### Running Tests
 
 ```bash
-# Run all tests (including integration tests that require Docker)
-dotnet test
-
-# Run only fast unit tests (skip integration tests)
-dotnet test --filter Category!=Integration
+dotnet test                                   # all, including integration tests (need Docker)
+dotnet test --filter Category!=Integration    # only fast unit tests
 ```
 
-**Integration tests** require Docker to be running. They spin up a real PostgreSQL container, create backups, verify integrity, and test restore operations end-to-end. If Docker is not available, skip them with the `--filter` command above.
+Integration tests start real PostgreSQL and SFTP containers and cover backup, verify, restore (other containers, other names, named hosts, safety dumps), drill, large streams, and the SFTP round trip with host key checking and encryption.
 
-### Publishing Release Binaries
-
-To create self-contained single-file executables for Windows and Linux:
-
-```bash
-# Windows x64
-dotnet publish src/PgDocker.Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true
-
-# Linux x64
-dotnet publish src/PgDocker.Cli -c Release -r linux-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true
-```
-
-Binaries are created in:
-- Windows: `src/PgDocker.Cli/bin/Release/net10.0/win-x64/publish/pgdocker.exe`
-- Linux: `src/PgDocker.Cli/bin/Release/net10.0/linux-x64/publish/pgdocker`
-
-**Important**: Copy `pgdocker.yml` to the same directory as the executable. The CLI will automatically find it when you run commands. This allows you to:
-1. Install the executable in any directory (e.g., `/usr/local/bin`, `C:\Program Files\pgdocker`)
-2. Place `pgdocker.yml` next to it
-3. Run `pgdocker` from anywhere without needing to specify `-c`
-
-The binary requires no .NET runtime on the target system.
+The version lives in `Directory.Build.props`; it is written to every manifest and shown by `pgdocker --version`.
 
 ## Next Steps
 
-1. Add environment variable support for secure password storage
-2. Add integration tests with SFTP server for upload/download
-3. Add support for scheduled backups via cron/Task Scheduler
-4. Performance optimizations for large databases
-5. Add incremental backup support
-6. Support custom SSH ports and SFTP timeout configuration
-7. Create GitHub releases with pre-built binaries for Windows/Linux
+1. Reach hosts without SSH: AWS EC2 through SSM Session Manager and Azure VMs through Bastion
+2. Prune the `_safety` dumps by age
+3. More engines (SQL Server, MySQL)
 
 ## License
 

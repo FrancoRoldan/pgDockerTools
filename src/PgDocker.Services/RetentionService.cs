@@ -24,25 +24,17 @@ public class RetentionService : IRetentionService
 
     public async Task PruneBackupsAsync(string configPath, bool dryRun = false)
     {
-        try
-        {
-            _logger.Information("Starting retention policy cleanup (dry-run: {DryRun})", dryRun);
+        _logger.Information("Starting retention policy cleanup (dry-run: {DryRun})", dryRun);
 
-            var config = await _configService.LoadConfigurationAsync(configPath);
-            await PruneLocalAsync(config, dryRun);
+        var config = await _configService.LoadConfigurationAsync(configPath);
+        await PruneLocalAsync(config, dryRun);
 
-            if (config.Sftp.Enabled)
-            {
-                var remoteCount = await _sftpService.PruneRemoteBackupsAsync(configPath, dryRun);
-                Console.WriteLine(dryRun
-                    ? $"Dry-run: {remoteCount} remote backup(s) would be deleted"
-                    : $"✓ Deleted {remoteCount} remote backup(s)");
-            }
-        }
-        catch (Exception ex)
+        if (config.Sftp.Enabled)
         {
-            _logger.Error(ex, "Retention policy cleanup failed");
-            throw;
+            var remoteCount = await _sftpService.PruneRemoteBackupsAsync(configPath, dryRun);
+            Console.WriteLine(dryRun
+                ? $"Dry-run: {remoteCount} remote backup(s) would be deleted"
+                : $"✓ Deleted {remoteCount} remote backup(s)");
         }
     }
 

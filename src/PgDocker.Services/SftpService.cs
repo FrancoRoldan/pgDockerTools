@@ -57,11 +57,34 @@ public class SftpService : ISftpService
                 filesToUpload.Add(path);
         }
 
-        using var client = CreateSftpClient(config.Sftp);
-        client.Connect();
-        _logger.Information("Connected to SFTP server {Host}:{Port}", config.Sftp.Host, config.Sftp.Port);
+        // Encrypted: only the .enc goes up. manifest.json and sha256.txt travel inside the archive,
+        // so nothing readable (database names included) is left on the server.
+        string? encrypted = null;
+        if (config.Sftp.Encrypt)
+        {
+            if (archive == null)
+                throw new InvalidOperationException("sftp.encrypt needs backup.compression: true (the archive is what gets encrypted)");
+            encrypted = archive + BackupCrypto.Extension;
+            BackupCrypto.EncryptFile(archive, encrypted, BackupCrypto.PassphraseFromEnvironment());
+            filesToUpload = new List<string> { encrypted };
+        }
 
-        var remoteBackupDir = RemoteCombine(config.Sftp.RemotePath, backupName);
+        try
+        {
+            await UploadFilesAsync(config.Sftp, RemoteCombine(config.Sftp.RemotePath, backupName), filesToUpload);
+        }
+        finally
+        {
+            if (encrypted != null)
+                File.Delete(encrypted);
+        }
+        _logger.Information("SFTP upload completed successfully");
+    }
+
+    private Task UploadFilesAsync(SftpConfig sftp, string remoteBackupDir, List<string> filesToUpload)
+    {
+        using var client = ConnectSftp(sftp);
+
         EnsureRemoteDirectory(client, remoteBackupDir);
 
         foreach (var file in filesToUpload)
@@ -78,8 +101,8 @@ public class SftpService : ISftpService
                 }
                 catch (Exception ex)
                 {
-                    _logger.Error(ex, "Failed to upload {FileName} to {RemotePath}", fileName, remotePath);
-                    throw;
+                    // SSH.NET's message doesn't name the file; the CLI logs this once.
+                    throw new InvalidOperationException($"Failed to upload {fileName} to {remotePath}: {ex.Message}", ex);
                 }
             }
 
@@ -92,7 +115,7 @@ public class SftpService : ISftpService
         }
 
         client.Disconnect();
-        _logger.Information("SFTP upload completed successfully");
+        return Task.CompletedTask;
     }
 
     public async Task DownloadBackupAsync(string backupName, string? configPath = null)
@@ -112,10 +135,8 @@ public class SftpService : ISftpService
         Directory.CreateDirectory(localBackupPath);
         string? archive = null;
 
-        using (var client = CreateSftpClient(config.Sftp))
+        using (var client = ConnectSftp(config.Sftp))
         {
-            client.Connect();
-            _logger.Information("Connected to SFTP server {Host}:{Port}", config.Sftp.Host, config.Sftp.Port);
 
             var remoteBackupPath = RemoteCombine(config.Sftp.RemotePath, backupName);
             if (!client.Exists(remoteBackupPath))
@@ -127,17 +148,35 @@ public class SftpService : ISftpService
 
             foreach (var file in remoteFiles)
             {
-                var isArchive = IsArchive(file.Name);
+                var isEncrypted = file.Name.EndsWith(BackupCrypto.Extension, StringComparison.OrdinalIgnoreCase);
+                var plainName = isEncrypted ? file.Name[..^BackupCrypto.Extension.Length] : file.Name;
+                var isArchive = IsArchive(plainName);
                 // Archives live next to the backup directory locally, as the backup command leaves them.
-                var localPath = Path.Combine(isArchive ? localRoot : localBackupPath, file.Name);
-                if (isArchive)
-                    archive = localPath;
+                var localDir = isArchive ? localRoot : localBackupPath;
+                var localPath = Path.Combine(localDir, file.Name);
 
                 using (var fileStream = new FileStream(localPath, FileMode.Create, FileAccess.Write))
                 {
                     client.DownloadFile(file.FullName, fileStream);
                 }
                 _logger.Information("Downloaded {FileName} from {RemotePath}", file.Name, file.FullName);
+
+                if (isEncrypted)
+                {
+                    var plainPath = Path.Combine(localDir, plainName);
+                    try
+                    {
+                        BackupCrypto.DecryptFile(localPath, plainPath, BackupCrypto.PassphraseFromEnvironment());
+                    }
+                    finally
+                    {
+                        File.Delete(localPath);
+                    }
+                    localPath = plainPath;
+                }
+
+                if (isArchive)
+                    archive = localPath;
             }
 
             client.Disconnect();
@@ -166,8 +205,7 @@ public class SftpService : ISftpService
         _logger.Information("Remote retention: keep backups from last {Days} days (cutoff: {CutoffDate})",
             config.Retention.RemoteDays, cutoff);
 
-        using var client = CreateSftpClient(config.Sftp);
-        client.Connect();
+        using var client = ConnectSftp(config.Sftp);
 
         if (!client.Exists(config.Sftp.RemotePath))
             return 0;
@@ -197,6 +235,31 @@ public class SftpService : ISftpService
 
         client.Disconnect();
         return deleted;
+    }
+
+    public async Task<List<RemoteBackup>> ListRemoteBackupsAsync(string configPath)
+    {
+        var config = await _configService.LoadConfigurationAsync(configPath);
+        if (!config.Sftp.Enabled)
+            throw new InvalidOperationException("SFTP is not enabled in configuration");
+        ValidateSftpConfig(config.Sftp);
+
+        using var client = ConnectSftp(config.Sftp);
+        var backups = new List<RemoteBackup>();
+        if (client.Exists(config.Sftp.RemotePath))
+        {
+            foreach (var dir in client.ListDirectory(config.Sftp.RemotePath))
+            {
+                if (!dir.IsDirectory || !DateTime.TryParseExact(dir.Name, "yyyyMMdd_HHmmss", null,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var createdAt))
+                    continue;
+                var files = client.ListDirectory(dir.FullName).Where(f => f.IsRegularFile).ToList();
+                backups.Add(new RemoteBackup(dir.Name, createdAt, files.Sum(f => f.Length),
+                    files.Any(f => f.Name.EndsWith(BackupCrypto.Extension, StringComparison.OrdinalIgnoreCase))));
+            }
+        }
+        client.Disconnect();
+        return backups.OrderByDescending(b => b.CreatedAt).ToList();
     }
 
     private static string? FindLocalArchive(string parentDir, string backupName) =>
@@ -231,7 +294,8 @@ public class SftpService : ISftpService
         client.DeleteDirectory(path);
     }
 
-    private SftpClient CreateSftpClient(SftpConfig config)
+    /// <summary>Connects only if the server's host key is trusted (pinned fingerprint or known_hosts).</summary>
+    private SftpClient ConnectSftp(SftpConfig config)
     {
         var connectionInfo = config.Authentication?.ToLower() switch
         {
@@ -240,7 +304,37 @@ public class SftpService : ISftpService
             _ => throw new InvalidOperationException($"Unknown authentication method: {config.Authentication}. Supported: 'key', 'password'")
         };
 
-        return new SftpClient(connectionInfo);
+        var client = new SftpClient(connectionInfo);
+        var knownHosts = string.IsNullOrWhiteSpace(config.KnownHostsFile)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "known_hosts")
+            : ExpandPath(config.KnownHostsFile);
+        string? rejected = null;
+
+        client.HostKeyReceived += (_, e) =>
+        {
+            e.CanTrust = HostKeyVerifier.IsTrusted(config.Host, config.Port, e.HostKeyName, e.HostKey,
+                config.HostKeyFingerprint, knownHosts);
+            if (!e.CanTrust)
+                rejected = $"{e.HostKeyName} {HostKeyVerifier.Fingerprint(e.HostKey)}";
+        };
+
+        try
+        {
+            client.Connect();
+        }
+        catch (Exception ex) when (rejected != null)
+        {
+            client.Dispose();
+            throw new InvalidOperationException(
+                $"Host key of {config.Host}:{config.Port} is not trusted ({rejected}). " +
+                (string.IsNullOrWhiteSpace(config.HostKeyFingerprint)
+                    ? $"Connect once with 'ssh -p {config.Port} {config.Username}@{config.Host}' to add it to {knownHosts}, " +
+                      "or set sftp.hostKeyFingerprint after checking it on the server (ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub)."
+                    : "It does not match sftp.hostKeyFingerprint: the server key changed or this is not the expected server."), ex);
+        }
+
+        _logger.Information("Connected to SFTP server {Host}:{Port}", config.Host, config.Port);
+        return client;
     }
 
     private ConnectionInfo CreateKeyAuthenticationInfo(SftpConfig config)

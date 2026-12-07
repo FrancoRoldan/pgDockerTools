@@ -43,166 +43,146 @@ public class BackupService : IBackupService
     {
         var startTime = DateTime.UtcNow;
 
-        try
+        _logger.Information("Starting backup");
+
+        var config = await _configService.LoadConfigurationAsync(configPath);
+        var containerName = config.Postgres.Container;
+        // A container with host: is reached through that machine's Docker (e.g. ssh://user@server).
+        var docker = config.DockerHostOf(config.Postgres) is { } dockerHost ? _dockerService.ForHost(dockerHost) : _dockerService;
+        var postgres = _postgresService.For(docker);
+        var backupPath = config.Backup.Path;
+
+        // Ensure backup directory exists
+        Directory.CreateDirectory(backupPath);
+
+        // Check Docker availability
+        if (!await docker.IsDockerAvailableAsync())
         {
-            _logger.Information("Starting backup");
-
-            var config = await _configService.LoadConfigurationAsync(configPath);
-            var containerName = config.Postgres.Container;
-            var backupPath = config.Backup.Path;
-
-            // Ensure backup directory exists
-            Directory.CreateDirectory(backupPath);
-
-            // Check Docker availability
-            if (!await _dockerService.IsDockerAvailableAsync())
-            {
-                _logger.Error("Docker is not available");
-                throw new InvalidOperationException("Docker is not available");
-            }
-
-            _logger.Information("Docker is available");
-
-            // Check container exists and is running
-            if (!await _dockerService.ContainerExistsAsync(containerName))
-            {
-                _logger.Error("Container {Container} does not exist", containerName);
-                throw new InvalidOperationException($"Container {containerName} does not exist");
-            }
-
-            if (!await _dockerService.ContainerIsRunningAsync(containerName))
-            {
-                _logger.Error("Container {Container} is not running", containerName);
-                throw new InvalidOperationException($"Container {containerName} is not running");
-            }
-
-            _logger.Information("Container {Container} is running", containerName);
-
-            var username = string.IsNullOrWhiteSpace(config.Postgres.Username)
-                ? await _dockerService.GetPostgresUserAsync(containerName)
-                : config.Postgres.Username;
-
-            // Get PostgreSQL version
-            var pgVersion = await _postgresService.GetPostgresVersionAsync(containerName, username);
-            _logger.Information("PostgreSQL {Version} detected", pgVersion);
-
-            // Get database list
-            var databases = await _postgresService.GetDatabaseListAsync(
-                containerName,
-                username,
-                config.Backup.ExcludeDatabases
-            );
-
-            // Filter to specific database if provided
-            if (!string.IsNullOrEmpty(databaseName))
-            {
-                if (!databases.Contains(databaseName))
-                    throw new InvalidOperationException($"Database '{databaseName}' not found");
-                databases = new List<string> { databaseName };
-            }
-
-            _logger.Information("Found {Count} databases", databases.Count);
-
-            // Create backup directory
-            var backupDir = Path.Combine(
-                backupPath,
-                DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")
-            );
-            Directory.CreateDirectory(backupDir);
-
-            // Backup globals
-            _logger.Information("Backing up global objects");
-            var globalsPath = Path.Combine(backupDir, "globals.sql");
-            using (var globalsStream = await _dockerService.ExecuteCommandAsync(
-                containerName,
-                "pg_dumpall",
-                new[] { "-U", username, "--globals-only" }
-            ))
-            {
-                using (var fileStream = File.Create(globalsPath))
-                {
-                    await globalsStream.CopyToAsync(fileStream);
-                }
-            }
-
-            // Backup each database
-            var fileHashes = new Dictionary<string, string>();
-            foreach (var database in databases)
-            {
-                _logger.Information("Backing up database {Database}", database);
-                var dumpPath = Path.Combine(backupDir, $"{database}.dump");
-
-                using (var dumpStream = await _dockerService.ExecuteCommandAsync(
-                    containerName,
-                    "pg_dump",
-                    new[] { "-U", username, "-Fc", database }
-                ))
-                {
-                    using (var fileStream = File.Create(dumpPath))
-                    {
-                        await dumpStream.CopyToAsync(fileStream);
-                    }
-                }
-            }
-
-            // Calculate hashes
-            _logger.Information("Calculating hashes");
-            var globalsHash = await _hashService.CalculateFileHashAsync(globalsPath);
-            fileHashes[globalsPath] = globalsHash;
-
-            foreach (var database in databases)
-            {
-                var dumpPath = Path.Combine(backupDir, $"{database}.dump");
-                var hash = await _hashService.CalculateFileHashAsync(dumpPath);
-                fileHashes[dumpPath] = hash;
-            }
-
-            // Write manifest
-            _logger.Information("Creating manifest");
-            var manifest = new BackupManifest
-            {
-                ToolVersion = "1.0.0",
-                CreatedAt = DateTime.UtcNow,
-                Container = containerName,
-                PostgresVersion = pgVersion,
-                Databases = databases.Select(db => new DatabaseEntry
-                {
-                    Name = db,
-                    File = $"{db}.dump"
-                }).ToList()
-            };
-
-            await _manifestService.WriteManifestAsync(backupDir, manifest);
-
-            // Write SHA256 file
-            _logger.Information("Writing SHA256 checksums");
-            await _hashService.WriteSha256FileAsync(backupDir, fileHashes);
-
-            // Compress
-            if (config.Backup.Compression)
-            {
-                _logger.Information("Compressing backup");
-                await _compressionService.CompressDirectoryAsync(backupDir);
-                _logger.Information("Compression completed");
-            }
-
-            var duration = DateTime.UtcNow - startTime;
-            _logger.Information("Backup completed successfully in {Duration}ms", duration.TotalMilliseconds);
-
-            await RunPostBackupStepsAsync(backupDir, configPath, upload, prune);
-
-            return backupDir;
+            _logger.Error("Docker is not available");
+            throw new InvalidOperationException("Docker is not available");
         }
-        catch (PostBackupStepException)
+
+        _logger.Information("Docker is available");
+
+        // Check container exists and is running
+        if (!await docker.ContainerExistsAsync(containerName))
         {
-            throw;
+            _logger.Error("Container {Container} does not exist", containerName);
+            throw new InvalidOperationException($"Container {containerName} does not exist");
         }
-        catch (Exception ex)
+
+        if (!await docker.ContainerIsRunningAsync(containerName))
         {
-            _logger.Error(ex, "Backup failed");
-            throw;
+            _logger.Error("Container {Container} is not running", containerName);
+            throw new InvalidOperationException($"Container {containerName} is not running");
         }
+
+        _logger.Information("Container {Container} is running", containerName);
+
+        var username = string.IsNullOrWhiteSpace(config.Postgres.Username)
+            ? await docker.GetPostgresUserAsync(containerName)
+            : config.Postgres.Username;
+
+        // Get PostgreSQL version
+        var pgVersion = await postgres.GetPostgresVersionAsync(containerName, username);
+        _logger.Information("PostgreSQL {Version} detected", pgVersion);
+
+        // Get database list
+        var databases = await postgres.GetDatabaseListAsync(
+            containerName,
+            username,
+            config.Backup.ExcludeDatabases
+        );
+
+        // Filter to specific database if provided
+        if (!string.IsNullOrEmpty(databaseName))
+        {
+            if (!databases.Contains(databaseName))
+                throw new InvalidOperationException($"Database '{databaseName}' not found");
+            databases = new List<string> { databaseName };
+        }
+
+        _logger.Information("Found {Count} databases", databases.Count);
+
+        // Create backup directory
+        var backupDir = Path.Combine(
+            backupPath,
+            DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")
+        );
+        Directory.CreateDirectory(backupDir);
+
+        // Backup globals
+        _logger.Information("Backing up global objects");
+        var globalsPath = Path.Combine(backupDir, "globals.sql");
+        await docker.ExecuteCommandToFileAsync(
+            containerName, "pg_dumpall", new[] { "-U", username, "--globals-only" }, globalsPath);
+
+        // Backup each database
+        var fileHashes = new Dictionary<string, string>();
+        foreach (var database in databases)
+        {
+            _logger.Information("Backing up database {Database}", database);
+            var dumpPath = Path.Combine(backupDir, $"{database}.dump");
+
+            await docker.ExecuteCommandToFileAsync(
+                containerName, "pg_dump", new[] { "-U", username, "-Fc", database }, dumpPath);
+        }
+
+        // Calculate hashes
+        _logger.Information("Calculating hashes");
+        var globalsHash = await _hashService.CalculateFileHashAsync(globalsPath);
+        fileHashes[globalsPath] = globalsHash;
+
+        foreach (var database in databases)
+        {
+            var dumpPath = Path.Combine(backupDir, $"{database}.dump");
+            var hash = await _hashService.CalculateFileHashAsync(dumpPath);
+            fileHashes[dumpPath] = hash;
+        }
+
+        // Write manifest
+        _logger.Information("Creating manifest");
+        var manifest = new BackupManifest
+        {
+            ToolVersion = ToolVersion,
+            CreatedAt = DateTime.UtcNow,
+            Container = config.Postgres.Key,
+            PostgresVersion = pgVersion,
+            Databases = databases.Select(db => new DatabaseEntry
+            {
+                Name = db,
+                File = $"{db}.dump"
+            }).ToList()
+        };
+
+        await _manifestService.WriteManifestAsync(backupDir, manifest);
+
+        // Write SHA256 file
+        _logger.Information("Writing SHA256 checksums");
+        await _hashService.WriteSha256FileAsync(backupDir, fileHashes);
+
+        // Compress
+        if (config.Backup.Compression)
+        {
+            _logger.Information("Compressing backup");
+            await _compressionService.CompressDirectoryAsync(backupDir);
+            _logger.Information("Compression completed");
+        }
+
+        var duration = DateTime.UtcNow - startTime;
+        _logger.Information("Backup completed successfully in {Duration}ms", duration.TotalMilliseconds);
+
+        await RunPostBackupStepsAsync(backupDir, configPath, upload, prune);
+
+        return backupDir;
     }
+
+    // From <Version> in Directory.Build.props; the "+commit" suffix the SDK appends is dropped.
+    private static readonly string ToolVersion =
+        (typeof(BackupService).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .FirstOrDefault() as System.Reflection.AssemblyInformationalVersionAttribute)?.InformationalVersion.Split('+')[0]
+        ?? "unknown";
 
     // Upload/prune failures must not mark the (already saved) local backup as failed, and an upload failure must not skip prune.
     private async Task RunPostBackupStepsAsync(string backupDir, string configPath, bool upload, bool prune)

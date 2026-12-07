@@ -11,6 +11,8 @@ public class PostgresService : IPostgresService
         _dockerService = dockerService;
     }
 
+    public IPostgresService For(IDockerService docker) => new PostgresService(docker);
+
     public async Task<string> GetPostgresVersionAsync(string containerName, string username)
     {
         try

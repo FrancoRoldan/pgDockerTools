@@ -24,72 +24,64 @@ public class VerifyService : IVerifyService
 
     public async Task<bool> VerifyBackupAsync(string configPath, string backupName)
     {
-        try
+        _logger.Information("Verifying backup: {BackupName}", backupName);
+
+        var config = await _configService.LoadConfigurationAsync(configPath);
+        var backupPath = config.Backup.Path;
+
+        // Resolve backup directory
+        var backupDir = await _backupLocator.ResolveBackupDirectoryAsync(backupPath, backupName);
+
+        // Read stored hashes
+        var storedHashes = await _hashService.ReadSha256FileAsync(backupDir);
+
+        if (storedHashes.Count == 0)
         {
-            _logger.Information("Verifying backup: {BackupName}", backupName);
+            _logger.Warning("No hashes found in backup");
+            return false;
+        }
 
-            var config = await _configService.LoadConfigurationAsync(configPath);
-            var backupPath = config.Backup.Path;
+        // Verify each file
+        bool allValid = true;
+        foreach (var (filePath, storedHash) in storedHashes)
+        {
+            var fileName = Path.GetFileName(filePath);
+            var fullPath = Path.Combine(backupDir, fileName);
 
-            // Resolve backup directory
-            var backupDir = await _backupLocator.ResolveBackupDirectoryAsync(backupPath, backupName);
-
-            // Read stored hashes
-            var storedHashes = await _hashService.ReadSha256FileAsync(backupDir);
-
-            if (storedHashes.Count == 0)
+            if (!File.Exists(fullPath))
             {
-                _logger.Warning("No hashes found in backup");
-                return false;
+                Console.WriteLine($"✗ {fileName} (missing)");
+                allValid = false;
+                continue;
             }
 
-            // Verify each file
-            bool allValid = true;
-            foreach (var (filePath, storedHash) in storedHashes)
+            var calculatedHash = await _hashService.CalculateFileHashAsync(fullPath);
+            if (calculatedHash == storedHash)
             {
-                var fileName = Path.GetFileName(filePath);
-                var fullPath = Path.Combine(backupDir, fileName);
-
-                if (!File.Exists(fullPath))
-                {
-                    Console.WriteLine($"✗ {fileName} (missing)");
-                    allValid = false;
-                    continue;
-                }
-
-                var calculatedHash = await _hashService.CalculateFileHashAsync(fullPath);
-                if (calculatedHash == storedHash)
-                {
-                    Console.WriteLine($"✓ {fileName}");
-                }
-                else
-                {
-                    Console.WriteLine($"✗ {fileName} (hash mismatch)");
-                    _logger.Warning("Hash mismatch for {File}: expected {Expected}, got {Calculated}",
-                        fileName, storedHash, calculatedHash);
-                    allValid = false;
-                }
-            }
-
-            if (allValid)
-            {
-                Console.WriteLine();
-                Console.WriteLine("Backup integrity: OK");
-                _logger.Information("Backup verification passed");
+                Console.WriteLine($"✓ {fileName}");
             }
             else
             {
-                Console.WriteLine();
-                Console.WriteLine("Backup integrity: FAILED");
-                _logger.Warning("Backup verification failed");
+                Console.WriteLine($"✗ {fileName} (hash mismatch)");
+                _logger.Warning("Hash mismatch for {File}: expected {Expected}, got {Calculated}",
+                    fileName, storedHash, calculatedHash);
+                allValid = false;
             }
+        }
 
-            return allValid;
-        }
-        catch (Exception ex)
+        if (allValid)
         {
-            _logger.Error(ex, "Backup verification failed");
-            throw;
+            Console.WriteLine();
+            Console.WriteLine("Backup integrity: OK");
+            _logger.Information("Backup verification passed");
         }
+        else
+        {
+            Console.WriteLine();
+            Console.WriteLine("Backup integrity: FAILED");
+            _logger.Warning("Backup verification failed");
+        }
+
+        return allValid;
     }
 }

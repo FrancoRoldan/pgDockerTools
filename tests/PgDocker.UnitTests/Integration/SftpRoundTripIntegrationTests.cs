@@ -46,6 +46,7 @@ sftp:
   authentication: password
   password: pass
   remotePath: /upload/backups
+  knownHostsFile: {Path.Combine(_root, "known_hosts")}
 ");
 
         var services = new ServiceCollection();
@@ -83,6 +84,8 @@ sftp:
             new Dictionary<string, string> { [dump] = await hashService.CalculateFileHashAsync(dump) });
         await _sp.GetRequiredService<ICompressionService>().CompressDirectoryAsync(backupDir);
 
+        await TrustServerAsync(sftp, backupDir);
+
         await sftp.UploadBackupAsync(backupDir, _configPath);
 
         // Wipe local copy so the download has to bring everything back.
@@ -97,5 +100,58 @@ sftp:
         Assert.Equal(1, await sftp.PruneRemoteBackupsAsync(_configPath, dryRun: true));
         Assert.Equal(1, await sftp.PruneRemoteBackupsAsync(_configPath));
         Assert.Equal(0, await sftp.PruneRemoteBackupsAsync(_configPath));
+    }
+
+    [Fact]
+    public async Task EncryptedUpload_LeavesOnlyCiphertextOnServer_AndDownloadDecrypts()
+    {
+        var hashService = _sp.GetRequiredService<IHashService>();
+        var sftp = _sp.GetRequiredService<ISftpService>();
+        var containerDir = Path.Combine(_root, "unused");
+        var backupDir = Path.Combine(containerDir, BackupName);
+        Directory.CreateDirectory(backupDir);
+        var dump = Path.Combine(backupDir, "secret.dump");
+        await File.WriteAllTextAsync(dump, "card numbers");
+        await File.WriteAllTextAsync(Path.Combine(backupDir, "manifest.json"), "{}");
+        await hashService.WriteSha256FileAsync(backupDir,
+            new Dictionary<string, string> { [dump] = await hashService.CalculateFileHashAsync(dump) });
+        await _sp.GetRequiredService<ICompressionService>().CompressDirectoryAsync(backupDir);
+
+        await TrustServerAsync(sftp, backupDir);
+        await File.AppendAllTextAsync(_configPath, "  encrypt: true\n");
+        Environment.SetEnvironmentVariable("PGDOCKER_ENCRYPTION_KEY", "test passphrase");
+        try
+        {
+            await sftp.UploadBackupAsync(backupDir, _configPath);
+
+            // Only the .enc is on the server: no manifest, no checksums, no archive in clear.
+            var remote = Assert.Single(await sftp.ListRemoteBackupsAsync(_configPath));
+            Assert.Equal(BackupName, remote.Name);
+            Assert.True(remote.Encrypted);
+
+            Directory.Delete(backupDir, recursive: true);
+            foreach (var archive in Directory.GetFiles(containerDir, BackupName + ".*"))
+                File.Delete(archive);
+
+            await sftp.DownloadBackupAsync(BackupName, _configPath);
+            Assert.Equal("card numbers", await File.ReadAllTextAsync(dump));
+            Assert.Empty(Directory.GetFiles(containerDir, "*.enc"));
+
+            Environment.SetEnvironmentVariable("PGDOCKER_ENCRYPTION_KEY", "wrong");
+            await Assert.ThrowsAnyAsync<Exception>(() => sftp.DownloadBackupAsync(BackupName, _configPath));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PGDOCKER_ENCRYPTION_KEY", null);
+        }
+    }
+
+    // An unknown server is refused, and the error tells the fingerprint to trust; pin it in the config.
+    private async Task TrustServerAsync(ISftpService sftp, string backupDir)
+    {
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => sftp.UploadBackupAsync(backupDir, _configPath));
+        var fingerprint = System.Text.RegularExpressions.Regex.Match(refused.Message, @"SHA256:\S+(?=\))").Value;
+        Assert.NotEmpty(fingerprint);
+        await File.AppendAllTextAsync(_configPath, $"  hostKeyFingerprint: \"{fingerprint}\"\n");
     }
 }

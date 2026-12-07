@@ -5,25 +5,21 @@ using System.Diagnostics;
 
 public class DockerService : IDockerService
 {
+    // null = the local Docker; otherwise a DOCKER_HOST value such as ssh://user@host.
+    private readonly string? _dockerHost;
+
+    public DockerService() { }
+
+    private DockerService(string dockerHost) => _dockerHost = dockerHost;
+
+    public IDockerService ForHost(string dockerHost) => new DockerService(dockerHost);
+
     public async Task<bool> IsDockerAvailableAsync()
     {
         try
         {
-            var process = new ProcessStartInfo
-            {
-                FileName = "docker",
-                Arguments = "ps",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using (var proc = Process.Start(process))
-            {
-                await proc!.WaitForExitAsync();
-                return proc.ExitCode == 0;
-            }
+            await RunAsync(new[] { "ps" });
+            return true;
         }
         catch
         {
@@ -33,8 +29,14 @@ public class DockerService : IDockerService
 
     public async Task<bool> ContainerExistsAsync(string containerName)
     {
-        var output = await ExecuteCommandAndGetOutputAsync("docker", new[] { "ps", "-a", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
+        var output = await RunAsync(new[] { "ps", "-a", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
         // docker's name filter matches substrings (e.g. "stockflow" matches "stockflow-app"), so compare exact names.
+        return output.Split('\n', StringSplitOptions.TrimEntries).Contains(containerName);
+    }
+
+    public async Task<bool> ContainerIsRunningAsync(string containerName)
+    {
+        var output = await RunAsync(new[] { "ps", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
         return output.Split('\n', StringSplitOptions.TrimEntries).Contains(containerName);
     }
 
@@ -52,161 +54,88 @@ public class DockerService : IDockerService
         }
     }
 
-    public async Task<bool> ContainerIsRunningAsync(string containerName)
+    public async Task ExecuteCommandToFileAsync(string containerName, string command, string[] args, string outputPath)
     {
-        var output = await ExecuteCommandAndGetOutputAsync("docker", new[] { "ps", "--filter", $"name={containerName}", "--format", "{{.Names}}" });
-        // docker's name filter matches substrings (e.g. "stockflow" matches "stockflow-app"), so compare exact names.
-        return output.Split('\n', StringSplitOptions.TrimEntries).Contains(containerName);
+        // Streamed straight to disk: a multi-GB dump never sits in memory.
+        await using var file = File.Create(outputPath);
+        await RunAsync(Exec(containerName, command, args), stdout: file);
     }
 
-    public async Task<Stream> ExecuteCommandAsync(string containerName, string command, string[] args)
-    {
-        var allArgs = new List<string> { "exec", containerName, command };
-        allArgs.AddRange(args);
+    public Task<string> ExecuteCommandAndGetOutputAsync(string containerName, string command, string[] args) =>
+        RunAsync(Exec(containerName, command, args));
 
-        var process = new ProcessStartInfo
+    public Task<string> ExecuteCommandWithInputAsync(string containerName, string command, string[] args, Stream inputStream) =>
+        RunAsync(Exec(containerName, command, args, interactive: true), stdin: inputStream);
+
+    public Task<string> RunDockerAsync(params string[] args) => RunAsync(args);
+
+    private static string[] Exec(string containerName, string command, string[] args, bool interactive = false) =>
+        (interactive ? new[] { "exec", "-i", containerName, command } : new[] { "exec", containerName, command })
+            .Concat(args).ToArray();
+
+    /// <summary>
+    /// Runs docker with stdin, stdout and stderr all moving at once: writing all input before reading
+    /// output deadlocks as soon as the child fills its output pipe (e.g. pg_restore warnings).
+    /// </summary>
+    private async Task<string> RunAsync(string[] args, Stream? stdin = null, Stream? stdout = null)
+    {
+        var startInfo = new ProcessStartInfo
         {
             FileName = "docker",
-            Arguments = string.Join(" ", allArgs.Select(QuoteArgument)),
+            RedirectStandardInput = stdin != null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        // ArgumentList quotes each argument correctly on every OS (spaces, quotes, SQL).
+        foreach (var arg in args)
+            startInfo.ArgumentList.Add(arg);
 
-        // Pass PGPASSWORD from environment if set
+        if (_dockerHost != null)
+            startInfo.Environment["DOCKER_HOST"] = _dockerHost;
+
         var pgpassword = Environment.GetEnvironmentVariable("PGPASSWORD");
         if (!string.IsNullOrEmpty(pgpassword))
-        {
-            process.Environment["PGPASSWORD"] = pgpassword;
-        }
+            startInfo.Environment["PGPASSWORD"] = pgpassword;
 
-        var proc = Process.Start(process);
-        if (proc == null)
-            throw new InvalidOperationException("Failed to start docker process");
+        using var proc = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Failed to start docker process");
 
-        var memoryStream = new MemoryStream();
-        await proc.StandardOutput.BaseStream.CopyToAsync(memoryStream);
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        var stdoutTask = stdout != null
+            ? CopyAsync(proc.StandardOutput.BaseStream, stdout)
+            : proc.StandardOutput.ReadToEndAsync();
+        var stdinTask = stdin != null ? FeedAsync(proc, stdin) : Task.CompletedTask;
+
+        await Task.WhenAll(stdinTask, stdoutTask, stderrTask);
         await proc.WaitForExitAsync();
 
         if (proc.ExitCode != 0)
-        {
-            var error = await proc.StandardError.ReadToEndAsync();
-            throw new InvalidOperationException($"Docker command failed: {error}");
-        }
+            throw new InvalidOperationException($"Docker command failed: {(await stderrTask).Trim()}");
 
-        memoryStream.Position = 0;
-        return memoryStream;
+        return (await stdoutTask).Trim();
     }
 
-    public async Task<string> ExecuteCommandAndGetOutputAsync(string containerName, string command, string[] args)
+    private static async Task<string> CopyAsync(Stream from, Stream to)
     {
-        var allArgs = new List<string> { "exec", containerName, command };
-        allArgs.AddRange(args);
-
-        var process = new ProcessStartInfo
-        {
-            FileName = "docker",
-            Arguments = string.Join(" ", allArgs.Select(QuoteArgument)),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        // Pass PGPASSWORD from environment if set
-        var pgpassword = Environment.GetEnvironmentVariable("PGPASSWORD");
-        if (!string.IsNullOrEmpty(pgpassword))
-        {
-            process.Environment["PGPASSWORD"] = pgpassword;
-        }
-
-        using (var proc = Process.Start(process))
-        {
-            var output = await proc!.StandardOutput.ReadToEndAsync();
-            await proc.WaitForExitAsync();
-
-            if (proc.ExitCode != 0)
-            {
-                var error = await proc.StandardError.ReadToEndAsync();
-                throw new InvalidOperationException($"Docker command failed: {error}");
-            }
-
-            return output.Trim();
-        }
+        await from.CopyToAsync(to);
+        return "";
     }
 
-    public async Task<string> ExecuteCommandWithInputAsync(string containerName, string command, string[] args, Stream inputStream)
+    private static async Task FeedAsync(Process proc, Stream input)
     {
-        var allArgs = new List<string> { "exec", "-i", containerName, command };
-        allArgs.AddRange(args);
-
-        var process = new ProcessStartInfo
+        try
         {
-            FileName = "docker",
-            Arguments = string.Join(" ", allArgs.Select(QuoteArgument)),
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        // Pass PGPASSWORD from environment if set
-        var pgpassword = Environment.GetEnvironmentVariable("PGPASSWORD");
-        if (!string.IsNullOrEmpty(pgpassword))
-        {
-            process.Environment["PGPASSWORD"] = pgpassword;
+            await input.CopyToAsync(proc.StandardInput.BaseStream);
         }
-
-        using (var proc = Process.Start(process))
+        catch (IOException)
         {
-            // Write input to stdin
-            await inputStream.CopyToAsync(proc!.StandardInput.BaseStream);
+            // The child exited early (e.g. a bad argument); its exit code and stderr explain why.
+        }
+        finally
+        {
             proc.StandardInput.Close();
-
-            var output = await proc.StandardOutput.ReadToEndAsync();
-            await proc.WaitForExitAsync();
-
-            if (proc.ExitCode != 0)
-            {
-                var error = await proc.StandardError.ReadToEndAsync();
-                throw new InvalidOperationException($"Docker command failed: {error}");
-            }
-
-            return output.Trim();
         }
-    }
-
-    private async Task<string> ExecuteCommandAndGetOutputAsync(string command, string[] args)
-    {
-        var process = new ProcessStartInfo
-        {
-            FileName = command,
-            Arguments = string.Join(" ", args.Select(QuoteArgument)),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        using (var proc = Process.Start(process))
-        {
-            var output = await proc!.StandardOutput.ReadToEndAsync();
-            await proc.WaitForExitAsync();
-            return output.Trim();
-        }
-    }
-
-    private string QuoteArgument(string arg)
-    {
-        // Escape backslashes first, then escape double quotes
-        var escaped = arg.Replace("\\", "\\\\").Replace("\"", "\\\"");
-
-        // Always quote if it contains special characters or spaces
-        if (arg.Any(c => c == ' ' || c == '"' || c == '\\'))
-            return "\"" + escaped + "\"";
-
-        return arg;
     }
 }
