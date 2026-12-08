@@ -56,7 +56,8 @@ sftp:
         services.AddScoped<ICompressionService, CompressionService>();
         services.AddScoped<IBackupLocatorService, BackupLocatorService>();
         services.AddScoped<IVerifyService, VerifyService>();
-        services.AddScoped<ISftpService, SftpService>();
+        services.AddScoped<IRemoteStore, SftpStore>();
+        services.AddScoped<IRemoteStorageService, RemoteStorageService>();
         _sp = services.BuildServiceProvider();
     }
 
@@ -71,7 +72,7 @@ sftp:
     public async Task UploadThenDownload_RestoresVerifiedFiles_AndPruneDeletesOldRemote()
     {
         var hashService = _sp.GetRequiredService<IHashService>();
-        var sftp = _sp.GetRequiredService<ISftpService>();
+        var sftp = _sp.GetRequiredService<IRemoteStorageService>();
 
         // Backups live under <backup.path>/<container>/; the container here is "unused".
         var containerDir = Path.Combine(_root, "unused");
@@ -106,7 +107,7 @@ sftp:
     public async Task EncryptedUpload_LeavesOnlyCiphertextOnServer_AndDownloadDecrypts()
     {
         var hashService = _sp.GetRequiredService<IHashService>();
-        var sftp = _sp.GetRequiredService<ISftpService>();
+        var sftp = _sp.GetRequiredService<IRemoteStorageService>();
         var containerDir = Path.Combine(_root, "unused");
         var backupDir = Path.Combine(containerDir, BackupName);
         Directory.CreateDirectory(backupDir);
@@ -147,7 +148,7 @@ sftp:
     }
 
     // An unknown server is refused, and the error tells the fingerprint to trust; pin it in the config.
-    private async Task TrustServerAsync(ISftpService sftp, string backupDir)
+    private async Task TrustServerAsync(IRemoteStorageService sftp, string backupDir)
     {
         var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => sftp.UploadBackupAsync(backupDir, _configPath));
         var fingerprint = System.Text.RegularExpressions.Regex.Match(refused.Message, @"SHA256:\S+(?=\))").Value;

@@ -36,7 +36,10 @@ services.AddScoped<IBackupLocatorService, BackupLocatorService>();
 services.AddScoped<IBackupService, BackupService>();
 services.AddScoped<IVerifyService, VerifyService>();
 services.AddScoped<IRestoreService, RestoreService>();
-services.AddScoped<ISftpService, SftpService>();
+services.AddScoped<IRemoteStore, SftpStore>();
+services.AddScoped<IRemoteStore, S3Store>();
+services.AddScoped<IRemoteStorageService, RemoteStorageService>();
+services.AddScoped<IVolumeService, VolumeService>();
 services.AddScoped<IRetentionService, RetentionService>();
 services.AddScoped<IAlertService>(sp => new AlertService(sp.GetRequiredService<IConfigurationService>(), Log.Logger));
 services.AddScoped<DrillService>();
@@ -67,14 +70,14 @@ Argument<string> BackupNameArgument(string defaultValue = "latest") => new("back
 
 var databaseOption = new Option<string?>("--database", "-d") { Description = "Only this database" };
 
-var root = new RootCommand("pgdocker - backups of PostgreSQL in Docker: backup, restore, SFTP copies and retention");
+var root = new RootCommand("pgdocker - backups of PostgreSQL in Docker: backup, restore, remote copies (SFTP, S3) and retention");
 root.Options.Add(configOption);
 root.Options.Add(targetOption);
 root.Options.Add(verboseOption);
 root.Options.Add(quietOption);
 
 // ---- backup ----
-var uploadOption = new Option<bool>("--upload", "-u") { Description = "Upload to SFTP afterwards" };
+var uploadOption = new Option<bool>("--upload", "-u") { Description = "Upload to the remote destinations (SFTP, S3) afterwards" };
 var pruneAfterOption = new Option<bool>("--prune", "-p") { Description = "Apply the retention policy afterwards" };
 var backup = new Command("backup", "Create a backup of PostgreSQL databases") { databaseOption, uploadOption, pruneAfterOption };
 backup.SetAction(async (pr, _) =>
@@ -134,10 +137,12 @@ var asOption = new Option<string?>("--as") { Description = "Database name in the
 var cleanOption = new Option<bool>("--clean") { Description = "Drop and recreate the database if it already exists" };
 var yesOption = new Option<bool>("--yes", "-y") { Description = "Skip the confirmation" };
 var noSafetyOption = new Option<bool>("--no-safety-backup") { Description = "Don't dump a database before --clean drops it" };
-var remoteRestoreOption = new Option<bool>("--remote") { Description = "Download the backup from the SFTP server first" };
+var remoteRestoreOption = new Option<bool>("--remote") { Description = "Download the backup from the remote destination first" };
+var storeOption = new Option<string?>("--store") { Description = "Remote destination to read from: sftp or s3 (default: the only one enabled, or s3)" };
+var noVolumesOption = new Option<bool>("--no-volumes") { Description = "Don't restore the Docker volumes of the backup" };
 var restore = new Command("restore", "Restore databases from a backup")
 {
-    restoreName, databaseOption, toOption, asOption, cleanOption, yesOption, noSafetyOption, remoteRestoreOption
+    restoreName, databaseOption, toOption, asOption, cleanOption, yesOption, noSafetyOption, remoteRestoreOption, storeOption, noVolumesOption
 };
 restore.SetAction(async (pr, _) =>
 {
@@ -154,7 +159,7 @@ restore.SetAction(async (pr, _) =>
     try
     {
         if (pr.GetValue(remoteRestoreOption))
-            backupName = await DownloadFromRemote(configPath, backupName);
+            backupName = await DownloadFromRemote(configPath, backupName, pr.GetValue(storeOption));
 
         if (clean && !yes)
         {
@@ -173,7 +178,7 @@ restore.SetAction(async (pr, _) =>
 
         await sp.GetRequiredService<IRestoreService>().ExecuteRestoreAsync(configPath, backupName,
             string.IsNullOrEmpty(databaseName) ? null : databaseName, clean, yes, destinations, restoreAs,
-            safetyBackup: !pr.GetValue(noSafetyOption));
+            safetyBackup: !pr.GetValue(noSafetyOption), restoreVolumes: !pr.GetValue(noVolumesOption));
         return 0;
     }
     catch (Exception ex)
@@ -206,8 +211,8 @@ verify.SetAction(async (pr, _) =>
 root.Subcommands.Add(verify);
 
 // ---- list ----
-var remoteListOption = new Option<bool>("--remote") { Description = "List the backups on the SFTP server" };
-var list = new Command("list", "List available backups") { remoteListOption };
+var remoteListOption = new Option<bool>("--remote") { Description = "List the backups on the remote destination" };
+var list = new Command("list", "List available backups") { remoteListOption, storeOption };
 list.SetAction(async (pr, _) =>
 {
     var configPath = Init(pr);
@@ -219,9 +224,11 @@ list.SetAction(async (pr, _) =>
         foreach (var target in targets)
         {
             configService.Target = target;
-            Console.WriteLine($"\n{target}{(remote ? " (SFTP server)" : "")}");
+            var remoteStorage = sp.GetRequiredService<IRemoteStorageService>();
+            var storeName = remote ? remoteStorage.ResolveStore(await configService.LoadConfigurationAsync(configPath), pr.GetValue(storeOption)) : null;
+            Console.WriteLine($"\n{target}{(remote ? $" ({storeName})" : "")}");
             var rows = remote
-                ? (await sp.GetRequiredService<ISftpService>().ListRemoteBackupsAsync(configPath))
+                ? (await remoteStorage.ListRemoteBackupsAsync(configPath, storeName))
                     .Select(b => (b.Name, b.CreatedAt, b.SizeBytes, Flag: b.Encrypted ? "Encrypted" : "")).ToList()
                 : (await sp.GetRequiredService<IBackupLocatorService>().ListBackupsAsync(
                         (await configService.LoadConfigurationAsync(configPath)).Backup.Path))
@@ -270,6 +277,12 @@ info.SetAction(async (pr, _) =>
         Console.WriteLine($"Databases: {manifest.Databases.Count}");
         foreach (var db in manifest.Databases)
             Console.WriteLine($"  - {db.Name} ({db.File})");
+        if (manifest.Volumes.Count > 0)
+        {
+            Console.WriteLine($"Volumes: {manifest.Volumes.Count}");
+            foreach (var volume in manifest.Volumes)
+                Console.WriteLine($"  - {volume.Name} ({volume.File})");
+        }
         return 0;
     }
     catch (Exception ex)
@@ -283,7 +296,7 @@ root.Subcommands.Add(info);
 
 // ---- upload / download ----
 var uploadName = BackupNameArgument();
-var upload = new Command("upload", "Upload a backup to the SFTP server") { uploadName };
+var upload = new Command("upload", "Upload a backup to every enabled remote destination (SFTP, S3)") { uploadName };
 upload.SetAction(async (pr, _) =>
 {
     var configPath = Init(pr);
@@ -291,8 +304,8 @@ upload.SetAction(async (pr, _) =>
     {
         var config = await configService.LoadConfigurationAsync(configPath);
         var backupPath = await sp.GetRequiredService<IBackupLocatorService>().ResolveBackupDirectoryAsync(config.Backup.Path, pr.GetValue(uploadName)!);
-        await sp.GetRequiredService<ISftpService>().UploadBackupAsync(backupPath, configPath);
-        Console.WriteLine($"✓ {Path.GetFileName(backupPath)} uploaded to the SFTP server");
+        await sp.GetRequiredService<IRemoteStorageService>().UploadBackupAsync(backupPath, configPath);
+        Console.WriteLine($"✓ {Path.GetFileName(backupPath)} uploaded to {string.Join(" and ", sp.GetRequiredService<IRemoteStorageService>().EnabledStores(config))}");
         return 0;
     }
     catch (Exception ex)
@@ -305,13 +318,13 @@ upload.SetAction(async (pr, _) =>
 root.Subcommands.Add(upload);
 
 var downloadName = BackupNameArgument();
-var download = new Command("download", "Download a backup from the SFTP server, extract it and verify it") { downloadName };
+var download = new Command("download", "Download a backup from the remote destination, extract it and verify it") { downloadName, storeOption };
 download.SetAction(async (pr, _) =>
 {
     var configPath = Init(pr);
     try
     {
-        var name = await DownloadFromRemote(configPath, pr.GetValue(downloadName)!);
+        var name = await DownloadFromRemote(configPath, pr.GetValue(downloadName)!, pr.GetValue(storeOption));
         Console.WriteLine($"✓ {name} downloaded and verified");
         return 0;
     }
@@ -326,7 +339,7 @@ root.Subcommands.Add(download);
 
 // ---- prune ----
 var dryRunOption = new Option<bool>("--dry-run") { Description = "Show what would be deleted without deleting" };
-var prune = new Command("prune", "Remove old backups according to the retention policy (local and SFTP)") { dryRunOption };
+var prune = new Command("prune", "Remove old backups according to the retention policy (local, SFTP and S3)") { dryRunOption };
 prune.SetAction(async (pr, _) =>
 {
     var configPath = Init(pr);
@@ -481,13 +494,13 @@ async Task<List<string>?> ResolveTargetsOrReport(string configPath)
     }
 }
 
-async Task<string> DownloadFromRemote(string configPath, string backupName)
+async Task<string> DownloadFromRemote(string configPath, string backupName, string? store)
 {
-    var sftp = sp.GetRequiredService<ISftpService>();
+    var remote = sp.GetRequiredService<IRemoteStorageService>();
     if (backupName.Equals("latest", StringComparison.OrdinalIgnoreCase))
-        backupName = (await sftp.ListRemoteBackupsAsync(configPath)).FirstOrDefault()?.Name
-            ?? throw new InvalidOperationException("No backups on the SFTP server for this container");
-    await sftp.DownloadBackupAsync(backupName, configPath);
+        backupName = (await remote.ListRemoteBackupsAsync(configPath, store)).FirstOrDefault()?.Name
+            ?? throw new InvalidOperationException("No remote backups for this container");
+    await remote.DownloadBackupAsync(backupName, configPath, store);
     return backupName;
 }
 

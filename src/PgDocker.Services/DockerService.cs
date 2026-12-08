@@ -69,6 +69,14 @@ public class DockerService : IDockerService
 
     public Task<string> RunDockerAsync(params string[] args) => RunAsync(args);
 
+    public async Task RunDockerToFileAsync(string outputPath, params string[] args)
+    {
+        await using var file = File.Create(outputPath);
+        await RunAsync(args, stdout: file);
+    }
+
+    public Task<string> RunDockerWithInputAsync(Stream input, params string[] args) => RunAsync(args, stdin: input);
+
     private static string[] Exec(string containerName, string command, string[] args, bool interactive = false) =>
         (interactive ? new[] { "exec", "-i", containerName, command } : new[] { "exec", containerName, command })
             .Concat(args).ToArray();

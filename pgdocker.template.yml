@@ -28,6 +28,12 @@ postgres:
   #- container: moneyflow-db
   #  host: test-server
 
+  # Docker volumes to back up with the databases (e.g. uploaded files). Names as in
+  # docker volume ls; with Compose: <project>_<volume>. A full restore puts them back.
+  #- container: notesflow-db
+  #  volumes:
+  #    - notesflow_files_data
+
   # A single container can also be written without the list:
   #   postgres:
   #     container: postgres
@@ -41,10 +47,12 @@ backup:
   excludeDatabases:
     - template0
     - template1
+  # Image that reads and writes volumes (tar in a throwaway container)
+  volumeImage: alpine:3
 
 retention:
   # prune deletes local backups older than localDays and, when sftp is enabled,
-  # remote backups older than remoteDays.
+  # remote backups (sftp and s3) older than remoteDays.
   localDays: 30
   remoteDays: 90
 
@@ -80,6 +88,24 @@ sftp:
 
   # Encrypt archives before upload; only the .enc file reaches the server.
   # Passphrase in the PGDOCKER_ENCRYPTION_KEY environment variable. Needs backup.compression: true.
+  encrypt: false
+
+# S3 (or S3-compatible storage) for the remote copies. Can be on together with sftp: upload and
+# prune use both; list --remote, download and restore --remote read from S3 (or --store sftp).
+# Each backup goes to s3://<bucket>/<prefix>/<container>/<backup-name>/.
+# Credentials: the AWS default chain (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, AWS_PROFILE,
+# ~/.aws, or the IAM role of an EC2 instance); profile: picks one from ~/.aws.
+s3:
+  enabled: false
+  bucket: my-backups              # or PGDOCKER_S3_BUCKET
+  prefix: pgdocker
+  region: us-east-2               # empty = AWS_REGION or the profile's region
+  profile: ""
+  # S3-compatible storage (MinIO, Cloudflare R2, an emulator):
+  # endpoint: https://s3.example.com
+  # forcePathStyle: true
+  # storageClass: STANDARD_IA     # cheaper for backups that are rarely read
+  # Upload only an encrypted archive, as with sftp (passphrase in PGDOCKER_ENCRYPTION_KEY)
   encrypt: false
 
 # Other machines' Docker engines: for containers with host: under postgres:, and for

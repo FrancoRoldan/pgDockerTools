@@ -7,18 +7,18 @@ public class RetentionService : IRetentionService
 {
     private readonly IBackupLocatorService _backupLocator;
     private readonly IConfigurationService _configService;
-    private readonly ISftpService _sftpService;
+    private readonly IRemoteStorageService _remoteStorage;
     private readonly ILogger _logger;
 
     public RetentionService(
         IBackupLocatorService backupLocator,
         IConfigurationService configService,
-        ISftpService sftpService,
+        IRemoteStorageService remoteStorage,
         ILogger logger)
     {
         _backupLocator = backupLocator;
         _configService = configService;
-        _sftpService = sftpService;
+        _remoteStorage = remoteStorage;
         _logger = logger;
     }
 
@@ -29,9 +29,9 @@ public class RetentionService : IRetentionService
         var config = await _configService.LoadConfigurationAsync(configPath);
         await PruneLocalAsync(config, dryRun);
 
-        if (config.Sftp.Enabled)
+        if (_remoteStorage.EnabledStores(config).Count > 0)
         {
-            var remoteCount = await _sftpService.PruneRemoteBackupsAsync(configPath, dryRun);
+            var remoteCount = await _remoteStorage.PruneRemoteBackupsAsync(configPath, dryRun);
             Console.WriteLine(dryRun
                 ? $"Dry-run: {remoteCount} remote backup(s) would be deleted"
                 : $"✓ Deleted {remoteCount} remote backup(s)");

@@ -11,6 +11,7 @@ public class RestoreService : IRestoreService
     private readonly IManifestService _manifestService;
     private readonly IDockerService _dockerService;
     private readonly IConfigurationService _configService;
+    private readonly IVolumeService _volumeService;
     private readonly ILogger _logger;
 
     public RestoreService(
@@ -19,6 +20,7 @@ public class RestoreService : IRestoreService
         IManifestService manifestService,
         IDockerService dockerService,
         IConfigurationService configService,
+        IVolumeService volumeService,
         ILogger logger)
     {
         _backupLocator = backupLocator;
@@ -26,11 +28,12 @@ public class RestoreService : IRestoreService
         _manifestService = manifestService;
         _dockerService = dockerService;
         _configService = configService;
+        _volumeService = volumeService;
         _logger = logger;
     }
 
     public async Task ExecuteRestoreAsync(string configPath, string backupName, string? databaseName = null, bool clean = false, bool yes = false,
-        IReadOnlyList<string>? destinations = null, string? restoreAs = null, bool safetyBackup = true)
+        IReadOnlyList<string>? destinations = null, string? restoreAs = null, bool safetyBackup = true, bool restoreVolumes = true)
     {
         var startTime = DateTime.UtcNow;
 
@@ -62,6 +65,11 @@ public class RestoreService : IRestoreService
             throw new InvalidOperationException(
                 $"--as needs a single database, but the backup has {databasesToRestore.Count}; choose one with -d");
 
+        // Volumes go with a full restore only: -d and --as pick one database.
+        var volumes = restoreVolumes && string.IsNullOrEmpty(databaseName) && restoreAs == null
+            ? manifest.Volumes
+            : new List<VolumeEntry>();
+
         // No --to: back into the container the backup came from, local or on its host.
         var targets = destinations is { Count: > 0 } ? destinations.Distinct().ToList() : new List<string> { sourceKey };
 
@@ -78,9 +86,13 @@ public class RestoreService : IRestoreService
                 var safetyDir = safetyBackup
                     ? Path.Combine(BackupRoot(config), "_safety", destination.Replace(':', '_'))
                     : null;
+                // Checked before any database is touched: a volume with data is only replaced with --clean.
+                await CheckVolumesAsync(docker, volumes, config.Backup.VolumeImage, clean, destination);
                 await RestoreIntoAsync(docker, containerName, configuredUser, sameContainer, backupDir, manifest,
                     databasesToRestore, restoreAs, restoreGlobals: sameContainer && string.IsNullOrEmpty(databaseName), clean, safetyDir);
-                Console.WriteLine($"✓ {destination}: restored {string.Join(", ", databasesToRestore.Select(db => restoreAs ?? db))}");
+                await RestoreVolumesAsync(docker, volumes, config.Backup.VolumeImage, backupDir, safetyDir);
+                var restored = databasesToRestore.Select(db => restoreAs ?? db).Concat(volumes.Select(v => $"volume {v.Name}"));
+                Console.WriteLine($"✓ {destination}: restored {string.Join(", ", restored)}");
             }
             catch (Exception ex)
             {
@@ -99,6 +111,39 @@ public class RestoreService : IRestoreService
     }
 
     private static readonly System.Text.RegularExpressions.Regex SafeName = new("^[A-Za-z0-9_-]+$");
+
+    private async Task CheckVolumesAsync(IDockerService docker, List<VolumeEntry> volumes, string image, bool clean, string destination)
+    {
+        if (clean)
+            return;
+        foreach (var volume in volumes)
+            if (await _volumeService.ExistsAsync(docker, volume.Name) && !await _volumeService.IsEmptyAsync(docker, volume.Name, image))
+                throw new InvalidOperationException(
+                    $"Volume {volume.Name} on {destination} already has files. Use --clean to replace them, or --no-volumes to leave it");
+    }
+
+    private async Task RestoreVolumesAsync(IDockerService docker, List<VolumeEntry> volumes, string image, string backupDir, string? safetyDir)
+    {
+        foreach (var volume in volumes)
+        {
+            var file = Path.Combine(backupDir, volume.File);
+            if (!File.Exists(file))
+                throw new FileNotFoundException($"{volume.File} not found in backup");
+
+            var hasFiles = await _volumeService.ExistsAsync(docker, volume.Name) && !await _volumeService.IsEmptyAsync(docker, volume.Name, image);
+            // As with databases: what --clean replaces is saved first, and nothing is wiped if that fails.
+            if (hasFiles && safetyDir != null)
+            {
+                Directory.CreateDirectory(safetyDir);
+                var safetyPath = Path.Combine(safetyDir, $"{volume.Name}_{DateTime.UtcNow:yyyyMMdd_HHmmss}{VolumeEntry.Extension}");
+                await _volumeService.BackupAsync(docker, volume.Name, image, safetyPath);
+                Console.WriteLine($"  safety backup of volume {volume.Name} before replacing it: {safetyPath}");
+            }
+
+            _logger.Information("Restoring volume {Volume}", volume.Name);
+            await _volumeService.RestoreAsync(docker, volume.Name, image, file, wipe: hasFiles);
+        }
+    }
 
     // backup.path before it was scoped to "<container>" or "<host>/<container>".
     private static string BackupRoot(PgDockerConfig config)

@@ -1,7 +1,7 @@
 <Project>
   <!-- Single source of the version: written to every backup manifest and shown by the version option of the CLI. -->
   <PropertyGroup>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 </Project>

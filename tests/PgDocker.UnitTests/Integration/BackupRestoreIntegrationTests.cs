@@ -55,7 +55,9 @@ retention:
         services.AddScoped<IBackupService, BackupService>();
         services.AddScoped<IVerifyService, VerifyService>();
         services.AddScoped<IRestoreService, RestoreService>();
-        services.AddScoped<ISftpService, SftpService>();
+        services.AddScoped<IRemoteStore, SftpStore>();
+        services.AddScoped<IRemoteStorageService, RemoteStorageService>();
+        services.AddScoped<IVolumeService, VolumeService>();
         services.AddScoped<IRetentionService, RetentionService>();
         services.AddScoped<DrillService>();
 
@@ -283,6 +285,60 @@ retention:
         Assert.Equal("9", await docker.ExecuteCommandAndGetOutputAsync(container, "psql",
             new[] { "-U", "postgres", "-d", "far", "-tAc", "SELECT v FROM t" }));
         Assert.Single(Directory.GetFiles(Path.Combine(_tempBackupPath, "_safety", $"same-pc_{container}"), "far_*.dump"));
+    }
+
+    [Fact]
+    public async Task Volume_IsBackedUp_AndRestoredWithItsFiles_OnlyWithClean()
+    {
+        var docker = _serviceProvider.GetRequiredService<IDockerService>();
+        var volume = $"pgdocker-test-vol-{Guid.NewGuid().ToString()[..8]}";
+        await docker.RunDockerAsync("volume", "create", volume);
+        try
+        {
+            // Files as an app leaves them: a nested folder, and an owner other than root.
+            await docker.RunDockerAsync("run", "--rm", "-v", $"{volume}:/v", "alpine:3", "sh", "-c",
+                "mkdir -p /v/user1 && echo original > /v/user1/a.txt && chown -R 1000:1000 /v/user1");
+
+            var config = Path.Combine(_tempBackupPath, "volumes.yml");
+            await File.WriteAllTextAsync(config, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(_configPath),
+                @"  username: postgres\r?\n", $"  username: postgres\n  volumes:\n    - {volume}\n"));
+
+            var backupPath = await _serviceProvider.GetRequiredService<IBackupService>()
+                .ExecuteBackupAsync(config, upload: false, prune: false);
+            var manifest = await _serviceProvider.GetRequiredService<IManifestService>().ReadManifestAsync(backupPath);
+            var entry = Assert.Single(manifest.Volumes);
+            Assert.Equal(volume, entry.Name);
+            Assert.True(await _serviceProvider.GetRequiredService<IVerifyService>().VerifyBackupAsync(config, Path.GetFileName(backupPath)));
+
+            // The volume changes after the backup.
+            await docker.RunDockerAsync("run", "--rm", "-v", $"{volume}:/v", "alpine:3", "sh", "-c",
+                "rm -rf /v/user1 && echo later > /v/new.txt");
+            var restore = _serviceProvider.GetRequiredService<IRestoreService>();
+
+            // Without --clean a volume with files is left alone, and nothing else is touched either.
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                restore.ExecuteRestoreAsync(config, Path.GetFileName(backupPath)));
+            Assert.Contains(_fixture.ContainerName!, ex.Message);
+
+            await restore.ExecuteRestoreAsync(config, Path.GetFileName(backupPath), clean: true, yes: true);
+
+            var after = await docker.RunDockerAsync("run", "--rm", "-v", $"{volume}:/v", "alpine:3", "sh", "-c",
+                "cat /v/user1/a.txt; stat -c %u /v/user1/a.txt; ls /v");
+            Assert.Equal(new[] { "original", "1000", "user1" }, after.Split('\n', StringSplitOptions.TrimEntries));
+            // What --clean replaced was saved first.
+            Assert.Single(Directory.GetFiles(Path.Combine(_tempBackupPath, "_safety", _fixture.ContainerName!), $"{volume}_*.volume.tar.gz"));
+
+            // A fresh, missing volume is created and filled; --no-volumes leaves volumes out.
+            await docker.RunDockerAsync("volume", "rm", volume);
+            await restore.ExecuteRestoreAsync(config, Path.GetFileName(backupPath), clean: true, yes: true, restoreVolumes: false);
+            Assert.False(await _serviceProvider.GetRequiredService<IVolumeService>().ExistsAsync(docker, volume));
+            await restore.ExecuteRestoreAsync(config, Path.GetFileName(backupPath), clean: true, yes: true);
+            Assert.Equal("original", await docker.RunDockerAsync("run", "--rm", "-v", $"{volume}:/v", "alpine:3", "cat", "/v/user1/a.txt"));
+        }
+        finally
+        {
+            try { await docker.RunDockerAsync("volume", "rm", "-f", volume); } catch { /* already gone */ }
+        }
     }
 
     private static async Task<string> RunAsync(string file, string arguments)

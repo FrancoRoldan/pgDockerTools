@@ -13,7 +13,8 @@ public class BackupService : IBackupService
     private readonly IHashService _hashService;
     private readonly IManifestService _manifestService;
     private readonly ICompressionService _compressionService;
-    private readonly ISftpService _sftpService;
+    private readonly IRemoteStorageService _remoteStorage;
+    private readonly IVolumeService _volumeService;
     private readonly IRetentionService _retentionService;
     private readonly ILogger _logger;
 
@@ -24,8 +25,9 @@ public class BackupService : IBackupService
         IHashService hashService,
         IManifestService manifestService,
         ICompressionService compressionService,
-        ISftpService sftpService,
+        IRemoteStorageService remoteStorage,
         IRetentionService retentionService,
+        IVolumeService volumeService,
         ILogger logger)
     {
         _dockerService = dockerService;
@@ -34,7 +36,8 @@ public class BackupService : IBackupService
         _hashService = hashService;
         _manifestService = manifestService;
         _compressionService = compressionService;
-        _sftpService = sftpService;
+        _remoteStorage = remoteStorage;
+        _volumeService = volumeService;
         _retentionService = retentionService;
         _logger = logger;
     }
@@ -128,8 +131,26 @@ public class BackupService : IBackupService
                 containerName, "pg_dump", new[] { "-U", username, "-Fc", database }, dumpPath);
         }
 
+        // Docker volumes (e.g. the app's uploaded files), through the same Docker engine as the container.
+        // With -d only that database is backed up.
+        var volumeEntries = new List<VolumeEntry>();
+        foreach (var volume in string.IsNullOrEmpty(databaseName) ? config.Postgres.Volumes : new List<string>())
+        {
+            if (!await _volumeService.ExistsAsync(docker, volume))
+                throw new InvalidOperationException($"Volume {volume} does not exist (docker volume ls)");
+            _logger.Information("Backing up volume {Volume}", volume);
+            var entry = new VolumeEntry { Name = volume, File = volume + VolumeEntry.Extension };
+            await _volumeService.BackupAsync(docker, volume, config.Backup.VolumeImage, Path.Combine(backupDir, entry.File));
+            volumeEntries.Add(entry);
+        }
+
         // Calculate hashes
         _logger.Information("Calculating hashes");
+        foreach (var entry in volumeEntries)
+        {
+            var path = Path.Combine(backupDir, entry.File);
+            fileHashes[path] = await _hashService.CalculateFileHashAsync(path);
+        }
         var globalsHash = await _hashService.CalculateFileHashAsync(globalsPath);
         fileHashes[globalsPath] = globalsHash;
 
@@ -152,7 +173,8 @@ public class BackupService : IBackupService
             {
                 Name = db,
                 File = $"{db}.dump"
-            }).ToList()
+            }).ToList(),
+            Volumes = volumeEntries
         };
 
         await _manifestService.WriteManifestAsync(backupDir, manifest);
@@ -193,14 +215,14 @@ public class BackupService : IBackupService
         {
             try
             {
-                _logger.Information("Uploading backup to SFTP server");
-                await _sftpService.UploadBackupAsync(backupDir, configPath);
+                _logger.Information("Uploading backup to the remote destinations");
+                await _remoteStorage.UploadBackupAsync(backupDir, configPath);
                 _logger.Information("Backup uploaded successfully");
             }
             catch (Exception ex)
             {
-                _logger.Error(ex, "SFTP upload failed; local backup kept at {BackupDir}", backupDir);
-                failure = new PostBackupStepException(backupDir, ExitCode.SftpFailed, $"SFTP upload failed: {ex.Message}", ex);
+                _logger.Error(ex, "Remote upload failed; local backup kept at {BackupDir}", backupDir);
+                failure = new PostBackupStepException(backupDir, ExitCode.SftpFailed, $"Remote upload failed: {ex.Message}", ex);
             }
         }
 

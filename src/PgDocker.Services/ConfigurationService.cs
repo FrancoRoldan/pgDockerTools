@@ -22,6 +22,7 @@ public class ConfigurationService : IConfigurationService
         config.Backup.Path = Path.Combine(config.Backup.Path, target.Folder);
         if (!string.IsNullOrWhiteSpace(config.Sftp.RemotePath))
             config.Sftp.RemotePath = config.Sftp.RemotePath.TrimEnd('/') + "/" + target.Folder;
+        config.S3.Prefix = config.S3.Prefix.Trim('/').Length == 0 ? target.Folder : config.S3.Prefix.Trim('/') + "/" + target.Folder;
 
         return config;
     }
@@ -124,7 +125,17 @@ public class ConfigurationService : IConfigurationService
 
         if (string.IsNullOrWhiteSpace(config.Backup.Path))
             throw new InvalidOperationException("Backup path is required");
+
+        var badVolume = config.Targets.SelectMany(t => t.Volumes.Select(v => (t, v))).FirstOrDefault(x => !VolumeName.IsMatch(x.v));
+        if (badVolume.v != null)
+            throw new InvalidOperationException($"Container '{badVolume.t.Key}': '{badVolume.v}' is not a valid Docker volume name (see docker volume ls)");
+
+        if (config.S3.Enabled && string.IsNullOrWhiteSpace(config.S3.Bucket))
+            throw new InvalidOperationException("s3.enabled is true but s3.bucket is empty");
     }
+
+    // Docker's rule for volume names.
+    private static readonly System.Text.RegularExpressions.Regex VolumeName = new("^[A-Za-z0-9][A-Za-z0-9_.-]*$");
 
     private void ApplyEnvironmentOverrides(PgDockerConfig config)
     {
@@ -141,6 +152,9 @@ public class ConfigurationService : IConfigurationService
 
         var webhook = Environment.GetEnvironmentVariable("PGDOCKER_ALERT_WEBHOOK");
         if (!string.IsNullOrEmpty(webhook)) config.Alerts.Webhook = webhook;
+
+        var s3Bucket = Environment.GetEnvironmentVariable("PGDOCKER_S3_BUCKET");
+        if (!string.IsNullOrEmpty(s3Bucket)) config.S3.Bucket = s3Bucket;
 
         var telegramToken = Environment.GetEnvironmentVariable("PGDOCKER_TELEGRAM_TOKEN");
         if (!string.IsNullOrEmpty(telegramToken)) config.Alerts.Telegram.BotToken = telegramToken;

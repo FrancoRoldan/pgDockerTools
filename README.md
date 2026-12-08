@@ -1,8 +1,8 @@
 # pgDocker Tools — PostgreSQL Docker Backup Management CLI
 
-A cross-platform CLI (Windows and Linux) that backs up, restores and copies PostgreSQL databases running in Docker containers, and keeps copies on an SFTP server.
+A cross-platform CLI (Windows and Linux) that backs up, restores and copies PostgreSQL databases running in Docker containers, and keeps copies on an SFTP server and/or an S3 bucket.
 
-## Current Status: v0.2 (Active Development)
+## Current Status: v0.3 (Active Development)
 
 ### Features
 
@@ -11,9 +11,10 @@ A cross-platform CLI (Windows and Linux) that backs up, restores and copies Post
   - PostgreSQL user read from each container's `POSTGRES_USER`
   - Global objects (`pg_dumpall --globals-only`) and one `pg_dump -Fc` per database
   - Manifest and SHA-256 checksums; compression (.zip on Windows, .tar.gz on Linux)
-  - Optional SFTP upload (`-u`) and retention (`-p`) after the backup
+  - Docker volumes next to the databases (e.g. the app's uploaded files), as `.tar.gz`
+  - Optional upload to SFTP and/or S3 (`-u`) and retention (`-p`) after the backup
 - **Restore**
-  - Latest or a named backup, all databases or one (`-d`), local or straight from the SFTP server (`--remote`)
+  - Latest or a named backup, all databases or one (`-d`), local or straight from SFTP or S3 (`--remote`)
   - Into the backup's own container, other containers (`--to`, repeatable) or containers on other hosts (`--to host:container`)
   - Under another database name (`--as`)
   - Drop and recreate an existing database (`--clean`), with confirmation and a safety dump of what is dropped
@@ -22,7 +23,8 @@ A cross-platform CLI (Windows and Linux) that backs up, restores and copies Post
 - **Alerts**: failures of backup, prune and drill go to a webhook (Slack, Discord, ...) and/or Telegram
 - **Verify**: SHA-256 check of every file in a backup
 - **List / Info**: backups per container, and the details of one
-- **Prune**: retention by age, locally and on the SFTP server, with `--dry-run`
+- **Prune**: retention by age, locally and on the remote destinations, with `--dry-run`
+- **S3**: any bucket or S3-compatible storage, credentials from the AWS default chain (environment, `~/.aws` profile, EC2 instance role), multipart uploads, size check after upload, optional encryption
 - **SFTP**: key or password authentication, server identity checked against `known_hosts` or a pinned fingerprint, optional encryption before upload, size check after upload, checksum check after download
 - **Large databases**: dumps stream straight to disk and restores stream from it, so memory use doesn't grow with database size
 - **Safe to automate**: a lock keeps two runs from overlapping; logs go to the console and to one file per day
@@ -74,6 +76,9 @@ postgres:
     username: turnosflow         # only needed when it differs
   - container: moneyflow-db      # same name, on another machine:
     host: test-server            # a name under hosts:, below
+  - container: notesflow-db
+    volumes:                     # Docker volumes backed up with it (docker volume ls)
+      - notesflow_files_data
 
 backup:
   path: ./backups                # relative to where you run pgdocker
@@ -85,7 +90,7 @@ backup:
 
 retention:
   localDays: 30
-  remoteDays: 90                 # used when sftp is enabled
+  remoteDays: 90                 # used on sftp and s3
 
 sftp:
   enabled: true
@@ -97,6 +102,17 @@ sftp:
   privateKey: ~/.ssh/id_ed25519
   encrypt: false                 # true: upload only an encrypted archive (key in PGDOCKER_ENCRYPTION_KEY)
   # hostKeyFingerprint: "SHA256:..."   # optional; otherwise the server must be in ~/.ssh/known_hosts
+
+s3:                              # optional; can be on together with sftp
+  enabled: true
+  bucket: my-backups
+  prefix: pgdocker               # s3://my-backups/pgdocker/<container>/<backup-name>/
+  region: us-east-2
+  # profile: backups             # a profile in ~/.aws; empty = default chain
+  # endpoint: https://...        # S3-compatible storage (MinIO, R2, an emulator)
+  # forcePathStyle: true
+  # storageClass: STANDARD_IA
+  encrypt: false
 
 alerts:                          # optional, where failures are reported
   webhook: https://hooks.slack.com/services/...   # or PGDOCKER_ALERT_WEBHOOK
@@ -111,8 +127,10 @@ hosts:                           # other machines' Docker: for host: above and r
 - **Containers**: use the exact name from `docker ps --format "{{.Names}}"`. Ports don't matter: pgdocker runs `pg_dump` inside each container with `docker exec`. With Compose and no `container_name`, the name is `<folder>-<service>-1`. The old single-container form (`container:` directly under `postgres:`) still works.
 - **Containers on other machines**: add `host:` with a name from `hosts:`. Every command then reaches that container through the other machine's Docker (see [Other hosts](#other-hosts)); the dump still lands on this machine. Such a container is named `<host>:<container>`, e.g. `-t test-server:moneyflow-db`; the bare name works when no other host has it.
 - **Which container a command uses**: `backup`, `prune` and `list` run on every container unless you pass `-t <container>`. `restore`, `verify`, `info`, `upload` and `download` need `-t` when more than one is configured. If one container fails, the others still run and the exit code reports the failure.
-- **Folders**: backups are kept per container, `<backup.path>/<container>/` locally and `<remotePath>/<container>/` on the SFTP server; for a container on another host, `<host>/<container>/`.
-- **Environment variables** for secrets, so they stay out of the file: `PGDOCKER_SFTP_PASSWORD`, `PGDOCKER_ENCRYPTION_KEY`, `PGDOCKER_ALERT_WEBHOOK`, `PGDOCKER_TELEGRAM_TOKEN`. `PGDOCKER_SFTP_HOST`, `PGDOCKER_SFTP_USER` and `PGDOCKER_SFTP_PRIVATE_KEY` override those settings too.
+- **Folders**: backups are kept per container, `<backup.path>/<container>/` locally, `<remotePath>/<container>/` on the SFTP server and `<prefix>/<container>/` in S3; for a container on another host, `<host>/<container>/`.
+- **Remote destinations**: `-u`, `upload` and `prune` use every enabled one (sftp, s3); if one fails the others still run. `list --remote`, `download` and `restore --remote` read from one: the only one enabled, or S3 when both are; `--store sftp|s3` picks it.
+- **Volumes**: each one is read and written by a throwaway `alpine:3` container (`backup.volumeImage`) through the container's Docker engine, so volumes on other hosts work too. Owners and permissions are kept. Files written while the backup runs may be caught half-way: for a consistent copy, stop the app first.
+- **Environment variables** for secrets, so they stay out of the file: `PGDOCKER_SFTP_PASSWORD`, `PGDOCKER_ENCRYPTION_KEY`, `PGDOCKER_ALERT_WEBHOOK`, `PGDOCKER_TELEGRAM_TOKEN`. `PGDOCKER_SFTP_HOST`, `PGDOCKER_SFTP_USER`, `PGDOCKER_SFTP_PRIVATE_KEY` and `PGDOCKER_S3_BUCKET` override those settings too. S3 credentials are the standard AWS ones (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, or the instance role).
 
 See [SFTP_SETUP.md](SFTP_SETUP.md) for the SFTP server side.
 
@@ -122,10 +140,10 @@ See [SFTP_SETUP.md](SFTP_SETUP.md) for the SFTP server side.
 backup     Create a backup of PostgreSQL databases
 restore    Restore databases from a backup
 verify     Verify the integrity of a backup
-list       List available backups (--remote: on the SFTP server)
+list       List available backups (--remote: on SFTP or S3)
 info       Show information about a backup
-upload     Upload a backup to the SFTP server
-download   Download a backup from the SFTP server, extract and verify it
+upload     Upload a backup to every enabled remote destination (SFTP, S3)
+download   Download a backup from SFTP or S3, extract and verify it
 prune      Remove old backups according to the retention policy
 drill      Prove a backup restores, in a temporary container
 schedule   Run pgdocker automatically every day (set, show, remove)
@@ -156,10 +174,10 @@ pgdocker backup -u -p                    # then upload and apply retention
 | Option | Meaning |
 | --- | --- |
 | `-d, --database <name>` | Only this database (needs `-t` when several containers are configured) |
-| `-u, --upload` | Upload to SFTP afterwards |
+| `-u, --upload` | Upload to the remote destinations (SFTP, S3) afterwards |
 | `-p, --prune` | Apply the retention policy afterwards |
 
-If the backup succeeds but the upload or the retention fails, the backup is kept and reported as created; the exit code is 8 (SFTP) or 9 (retention).
+If the backup succeeds but the upload or the retention fails, the backup is kept and reported as created; the exit code is 8 (upload) or 9 (retention).
 
 ### Restore
 
@@ -178,7 +196,7 @@ pgdocker restore -t moneyflow-db -d moneyflow --to test-server:moneyflow-db --cl
 # Next to the original, under another name
 pgdocker restore -t moneyflow-db -d moneyflow --as moneyflow_copy
 
-# Straight from the SFTP server (downloads, verifies, restores)
+# Straight from the remote copy (downloads, verifies, restores; --store sftp|s3 when both are on)
 pgdocker restore -t moneyflow-db --remote
 ```
 
@@ -190,10 +208,14 @@ pgdocker restore -t moneyflow-db --remote
 | `--as <name>` | Database name in the destination (one database; letters, digits, `_`, `-`) |
 | `--clean` | Drop and recreate the database if it already exists |
 | `--no-safety-backup` | Don't dump an existing database before `--clean` drops it |
-| `--remote` | Download the backup from the SFTP server first (`latest` = newest there) |
+| `--remote` | Download the backup from the remote destination first (`latest` = newest there) |
+| `--store <sftp\|s3>` | Remote destination to read from |
+| `--no-volumes` | Don't restore the backup's Docker volumes |
 | `-y, --yes` | Skip the confirmation |
 
 Before `--clean` drops a database it is dumped to `<backup.path>/_safety/<destination>/<database>_<time>.dump`, so a wrong `--to` can be undone; if that dump fails, nothing is dropped. These files are not deleted by `prune`.
+
+**Volumes** (`volumes:` under the container): a full restore (no `-d`, no `--as`) also restores them, into volumes with the same name on the destination's Docker; a missing volume is created. A volume that already has files is only replaced with `--clean`, and is saved first to `<backup.path>/_safety/<destination>/<volume>_<time>.volume.tar.gz`. `--no-volumes` leaves them out; `drill` never restores them. A volume created by pgdocker before `docker compose up` makes Compose warn that it "already exists" and use it as is.
 
 The backup is verified once and restored into each destination in turn; if one fails, the others still run, and each destination is reported with ✓ or ✗. In a container other than the backup's own, roles (`globals.sql`) are not restored and objects are owned by that container's user (`pg_restore --no-owner --no-acl`), so the source's users never reach other environments.
 
@@ -218,7 +240,7 @@ Access to a Docker engine is equivalent to administrator access on that server: 
 pgdocker verify -t moneyflow-db                  # latest backup
 pgdocker verify -t moneyflow-db 20261205_213947
 pgdocker list                                    # every container
-pgdocker list --remote                           # what is on the SFTP server
+pgdocker list --remote                           # what is on the remote destination (--store sftp|s3)
 pgdocker info -t moneyflow-db 20261205_213947
 ```
 
@@ -270,7 +292,7 @@ pgdocker download -t moneyflow-db 20261205_213947
 
 ```bash
 pgdocker prune --dry-run                         # show what would be deleted
-pgdocker prune                                   # delete, locally and on the SFTP server
+pgdocker prune                                   # delete, locally and on SFTP and S3
 ```
 
 ## Backup Structure
@@ -281,12 +303,13 @@ backups/
     ├── 20261205_213947/
     │   ├── globals.sql          # roles and permissions
     │   ├── moneyflow.dump       # one pg_dump -Fc per database
+    │   ├── <volume>.volume.tar.gz   # one per volume in volumes:
     │   ├── manifest.json        # metadata
     │   └── sha256.txt           # checksums
     └── 20261205_213947.zip      # when compression is on (.tar.gz on Linux)
 ```
 
-On the SFTP server: `<remotePath>/<container>/<backup-name>/` holds the archive (or the dump files when compression is off), `manifest.json` and `sha256.txt`.
+On the SFTP server (`<remotePath>/<container>/<backup-name>/`) and in S3 (`<prefix>/<container>/<backup-name>/`), each backup holds the archive (or the dump files when compression is off), `manifest.json` and `sha256.txt`.
 
 ### manifest.json
 
@@ -298,6 +321,9 @@ On the SFTP server: `<remotePath>/<container>/<backup-name>/` holds the archive 
   "PostgresVersion": "16.15",
   "Databases": [
     { "Name": "moneyflow", "File": "moneyflow.dump" }
+  ],
+  "Volumes": [
+    { "Name": "notesflow_files_data", "File": "notesflow_files_data.volume.tar.gz" }
   ]
 }
 ```
@@ -323,7 +349,7 @@ Logs go to the console and to `logs/pgdocker-YYYYMMDD.log` next to the binary (o
 5  Backup failed
 6  Restore failed
 7  Integrity verification failed
-8  SFTP failed
+8  Remote upload or download failed (SFTP, S3)
 9  Retention failed
 ```
 
@@ -359,7 +385,7 @@ dotnet test                                   # all, including integration tests
 dotnet test --filter Category!=Integration    # only fast unit tests
 ```
 
-Integration tests start real PostgreSQL and SFTP containers and cover backup, verify, restore (other containers, other names, named hosts, safety dumps), drill, large streams, and the SFTP round trip with host key checking and encryption.
+Integration tests start real PostgreSQL, SFTP and S3 (Adobe S3Mock) containers and cover backup, verify, restore (other containers, other names, named hosts, safety dumps, volumes), drill, large streams, and the SFTP and S3 round trips with host key checking and encryption.
 
 The version lives in `Directory.Build.props`; it is written to every manifest and shown by `pgdocker --version`.
 

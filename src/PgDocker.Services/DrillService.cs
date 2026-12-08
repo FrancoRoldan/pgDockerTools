@@ -50,7 +50,7 @@ public class DrillService
 
             // A fresh container already has a "postgres" database, so --clean; nothing there is worth a safety copy.
             await _restoreService.ExecuteRestoreAsync(configPath, Path.GetFileName(backupDir), clean: true, yes: true,
-                destinations: new[] { container }, safetyBackup: false);
+                destinations: new[] { container }, safetyBackup: false, restoreVolumes: false);
 
             var tables = new Dictionary<string, int>();
             foreach (var db in manifest.Databases)
